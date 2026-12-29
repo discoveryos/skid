@@ -1,140 +1,168 @@
 # skid
 
-A complete package manager written in Rust with **zero external crates**.
-
-Everything is in-tree: the binary index, the dependency solver, the
-content-addressed store, the reflink materializer, the archive format,
-SHA-256 + deflate, the epoll HTTP client, the progress UI and the argument
-parser. The only non-`std` code is raw `extern "C"` OS bindings
-(`mmap`, `flock`, `ioctl`, `epoll`, `FICLONE`, `WSAEventSelect`).
-
-```toml
-[dependencies]        # Cargo.toml has none — by design
-```
-
----
-
-## Quick start
+**A system package manager for Linux.** Installs programs, libraries and
+tools onto the machine — like `apt`, `apk` and `pacman`, not like a language
+toolchain.
 
 ```console
-$ cargo build --release
-$ ./target/release/skid demo /tmp/demo      # generates a registry + project
-$ cd /tmp/demo/project
-$ skid install --index ../index.skididx --store ../cache --env ../env --offline
-→ reading index ../index.skididx
-→ resolving dependencies
-          ok wrote project/pkg.lock
-→ fetching 3 package(s)
-→ materializing 7 file(s) into ../env
-          ok installed 3 package(s), 7 file(s), 272 B in 42ms
-        info environment: ../env
-
-$ ../env/bin/alpha
-alpha 1.0.0
-$ skid tree --index ../index.skididx --store ../cache
-demo-app (3 packages)
-alpha 1.0.0
-└─ beta 1.2.0
-   └─ gamma 0.4.1
+$ sudo skid install htop
+→ updating manifests
+→ found htop 3.3.0 in manifests/H/htop
+→ fetching htop-3.3.0-x86_64-glibc.tar.gz
+→ installing to /opt/skid/htop-3.3.0
+          ok htop 3.3.0 → /usr/local/bin/htop
+$ htop
 ```
 
-`skid demo <dir>` builds a three-package registry (`alpha → beta → gamma`),
-packs the archives, compiles the binary index and writes a project that
-depends on `alpha` — so the whole pipeline can be exercised offline in one
-command.
+Written in Rust with **zero external crates**. The binary index, the
+dependency solver, the content-addressed store, the reflink materializer,
+the archive formats, SHA-256 + deflate, the epoll HTTP client, the progress
+UI and the argument parser are all in-tree; the only non-`std` code is raw
+`extern "C"` OS bindings (`mmap`, `flock`, `ioctl`, `epoll`, `FICLONE`).
 
 ---
 
-## Commands
+## How it works
+
+skid is built around a **manifests repository** — a GitHub repo, arranged
+like Microsoft's winget repo, that says what exists and where to get it.
+
+```text
+skid-manifests/
+  manifests/
+    A/alpha/
+      src.skoml       where the source lives + what it needs to build
+      release.skoml   prebuilt download template + the executable for PATH
+      build.skoml     how to rebuild for this architecture / libc
+    B/beta/
+      …
+    H/htop/
+      …
+```
+
+`skid install <pkg>` then does, in order:
+
+1. **asks for sudo** — installs are machine-wide;
+2. **updates the index** — `git pull` on the manifests repo, then compiles it
+   into the binary `SKIDIDX1` index;
+3. **searches the manifests** — finds the package under its A–Z letter;
+4. **picks a build** — a prebuilt matching `arch` + `libc` (`glibc`/`musl`)
+   from `release.skoml`, or a source build from `build.skoml` when nothing
+   fits;
+5. **installs** — extracts into `/opt/skid/<name>-<version>` and links the
+   main executable into `/usr/local/bin`.
+
+Packages live in `/opt/skid`, one directory per version, so two versions of
+the same program never fight. `/usr/local/bin` holds only symlinks, which
+makes `skid remove` a single `unlink`.
+
+### The three `.skoml` files
+
+`.skoml` is an English-like manifest dialect — one statement per line, no
+braces, no indentation rules.
+
+**`src.skoml`** — the source, and everything needed to build it:
+
+```text
+package is htop
+version is 3.3.0
+the source lives at https://github.com/htop-dev/htop
+depends on ncurses ^6
+requires gcc
+requires make
+```
+
+`requires` lists the **build dependencies** — compilers, languages and code
+generators (`gcc`, `clang`, `make`, `cmake`, `cargo`, `python3`, `go`, …).
+skid checks they are present before attempting a source build and tells you
+what to install if they are not.
+
+**`release.skoml`** — the prebuilt artifact and the executable that must end
+up on `PATH`:
+
+```text
+release is https://dl.example/htop-{version}-{arch}-{libc}.tar.gz
+main executable is bin/htop
+```
+
+**`build.skoml`** — the recipe used when no prebuilt fits this machine:
+
+```text
+build with ./configure --prefix={prefix}
+build with make -j{jobs}
+build produces bin/htop
+```
+
+Placeholders — `{version}` `{name}` `{arch}` `{libc}` `{prefix}` `{jobs}` —
+are substituted at install time, so one manifest serves x86_64/aarch64 ×
+glibc/musl.
+
+### Commands
 
 | Command | What it does |
 | --- | --- |
-| `skid init` | create a starter `pkg.toml` |
-| `skid install` | solve → lock → fetch → materialize `./env` (`i`) |
-| `skid remove <pkg>` | delete a dependency from `pkg.toml`, re-resolve, reinstall |
-| `skid sync` | install exactly what `pkg.lock` says (no re-solving) |
+| `skid install <pkg>…` | update index, resolve, install system-wide (sudo) |
+| `skid install` | install the package set in `./pkg.toml` into `./env` |
+| `skid remove <pkg>` | unlink a package from the machine |
+| `skid search <term>` | search the manifests (name and source URL) |
+| `skid update-index` | `git pull` the manifests repo, rebuild the index |
+| `skid sync` | install exactly what `pkg.lock` says |
 | `skid update` | drop the lockfile and re-resolve |
 | `skid gc [--dry-run]` | prune unreferenced CAS objects and stale staging dirs |
-| `skid index build <dir>` | compile a registry directory into `index.skididx` |
-| `skid index verify` | structural validation of the index (mmap + bounds + FNV) |
-| `skid pack <dir> [-o f]` | pack a directory into a deterministic `.skdp` archive |
+| `skid index build <dir>` | compile manifests or a registry dir into `index.skididx` |
+| `skid index verify` | structural validation (mmap + bounds + FNV checksum) |
+| `skid pack <dir> [-o f]` | pack a directory into a `.skdp` / `.tar` / `.tar.gz` archive |
 | `skid unlock` | remove `pkg.lock` |
 | `skid doctor` | store / index / lockfile / env / filesystem diagnostics |
-| `skid tree` | resolved dependency tree |
-| `skid why <pkg>` | shortest explanation chain for a package |
+| `skid tree` · `skid why <pkg>` | explain the resolved dependency graph |
 | `skid list [--json]` | what is materialized in the environment |
-| `skid demo [dir]` | generate the self-contained demo registry |
+| `skid demo [dir]` | generate a self-contained demo registry |
 
-Options: `--offline`, `--locked`, `--frozen`, `--features a,b`,
-`--no-default-features`, `--include-dev`, `--include-build`,
-`--target <triple>`, `--index`, `--registry`, `--store`, `--env`,
-`-C <dir>`, `-m <file>`, `--dry-run`, `--json`, `-q`, `-v`.
-Run `skid --help` for the full list.
+Options: `--offline`, `--locked`, `--frozen`, `--manifests <dir>`,
+`--index`, `--store`, `--env`, `--prefix`, `--features a,b`,
+`--no-default-features`, `--include-dev`, `--target <triple>`, `-C <dir>`,
+`-m <file>`, `--dry-run`, `--json`, `-q`, `-v`. Run `skid --help`.
 
-Environment variables: `$SKID_CACHE` (store root), `$SKID_INDEX`,
-`$SKID_ENV`, `$SKID_REGISTRY`, `$NO_COLOR`, `$SKID_INDEX_VERIFY=1` (verify
-the index checksum on every open).
+Environment: `$SKID_CACHE` (store root), `$SKID_INDEX`, `$SKID_ENV`,
+`$SKID_MANIFESTS` (manifests checkout), `$SKID_REGISTRY`, `$NO_COLOR`,
+`$SKID_INDEX_VERIFY=1` (verify the index checksum on every open).
 
 ---
 
-## Manifest and lockfile
+## Archive formats
 
-`pkg.toml` is written by a human; `pkg.lock` is written by skid and is
-byte-for-byte deterministic.
+| Format | Notes |
+| --- | --- |
+| `.skdp` | skid's native format: 64-byte header, central file table, per-entry deflate, embedded `pkg.toml`, FNV-1a64 checksum |
+| `.tar` | POSIX ustar — read and written |
+| `.tar.gz` | ustar inside gzip — read and written |
 
-```toml
-[package]
-name = "demo-app"
-version = "0.1.0"
+All three share one extractor with parallel fan-out across CPU cores and
+`safe_join` path-traversal protection (no `..`, no absolute paths).
+`.tar.xz` is **not** supported: it would need an LZMA2 range coder written
+from scratch, and gzip already covers the compression need.
 
-[dependencies]
-alpha = "^1.0"                     # caret / tilde / comparators / X-ranges
-beta  = { version = "~1.2", features = ["fast"], optional = true }
-
-[target.'cfg(os = "linux")'.dependencies]
-linux-only = "*"
-
-[dev-dependencies]                 # only with --include-dev
-```
-
-Path and git dependencies are rejected in v1 — everything resolves through
-the registry index.
-
-```text
-# skid lockfile v1 — machine-generated, do not edit
-version = 1
-root = "demo-app"
-root_version = "0.1.0"
-
-[[package]]
-name = "beta"
-version = "1.2.0"
-url = "/tmp/demo/registry/beta-1.2.0.skdp"
-sha256 = "8f…64 hex chars…"
-features = []
-deps = ["gamma@0.4.1"]
-```
-
-The lockfile is **pre-flattened**: every package carries its resolved
-`name@version` edges, so `--locked --offline` verification needs no solver
-work at all.
+Packing is deterministic — lexicographic sort, fixed field order — so the
+same directory always produces byte-identical archives.
 
 ---
 
 ## Architecture
 
 ```text
-pkg.toml ──parse──► Manifest ──┐
-                               ▼
- index.skididx ──mmap──► IndexView ──► solver (CDCL-ish) ──► Resolution
- (zero-copy)            (zero-copy)         │
-                                            ▼
-                              pkg.lock (deterministic)
-                                            │
-                     ┌──────────────────────┴───────────────────────┐
-                     ▼                                              ▼
-              archive CAS  ──reflink/hardlink──►  .staging-<uuid> ──rename()──► ./env
-              ~/.cache/skid/cas/…                 (same filesystem)
+manifests/ (GitHub) ──git pull──► .skoml parser ──► SKIDIDX1 (mmap cache)
+                                                        │
+pkg.toml ──parse──► Manifest ───────────────────────────┤
+                                                        ▼
+                                             solver (conflict-driven)
+                                                        │
+                                                        ▼
+                                     pkg.lock (deterministic, pre-flattened)
+                                                        │
+                     ┌──────────────────────────────────┴──────────────────┐
+                     ▼                                                     ▼
+              archive CAS ──reflink/hardlink──► .staging-<uuid> ──rename()──► /opt/skid/<pkg>-<ver>
+              ~/.cache/skid/cas/…                  (same filesystem)          + /usr/local/bin symlinks
 ```
 
 ### Binary index (`SKIDIDX1`)
@@ -143,19 +171,29 @@ pkg.toml ──parse──► Manifest ──┐
 header 56 B | PkgRec[] 16 B | CandRec[] 48 B | DepRec[] 32 B | string pool
 ```
 
-All offsets are relative `u32`s, sections are 4-byte aligned, and the whole
-body carries an FNV-1a64 checksum. `IndexView::open` mmaps the file and
-slices it into `#[repr(C)]` views — candidate lists and dependency edges are
-plain `&[CandRec]` / `&[DepRec]` slices, so the solver never copies an
-edge. Lookups are binary search over the sorted package table.
+All offsets are relative `u32`s, sections are 4-byte aligned, and the body
+carries an FNV-1a64 checksum. `IndexView::open` mmaps the file and slices it
+into `#[repr(C)]` views, so candidate lists and dependency edges are plain
+`&[CandRec]` / `&[DepRec]` slices — the solver never copies an edge. Lookups
+are binary search over the sorted package table.
+
+The manifests `.skoml` files are compiled into this format once per
+`update-index`, so installs read a mmap'd binary rather than re-parsing text.
 
 ### Solver
 
 A conflict-driven backtracking solver whose *only* state is the decision
 stack; the requirement map is replayed from scratch after every push/pop,
-which makes backtracking trivially correct. Every clause carries an
-`Origin` (`Root` / `Dep(decision)`), so conflicts print the chain that
-produced them:
+which makes backtracking trivially correct. Each conflict learns a
+**nogood** — the blamed decision set — and any future decision set
+containing a nogood is pruned. Candidate order is newest-first with yanked
+versions excluded; package selection uses minimum-remaining-values with name
+tie-breaking, so results are deterministic run to run.
+
+Markers (`os = "linux"`, `cfg(...)`, target triples), optional dependencies,
+feature unification and pre-release rules are all handled during replay.
+
+Conflicts print the chain that produced them:
 
 ```text
 error: cannot resolve dependencies: no version of y satisfies all of the above
@@ -167,67 +205,40 @@ error: cannot resolve dependencies: no version of y satisfies all of the above
     no version of y satisfies all of the above
 ```
 
-Each conflict learns a **nogood** (the blamed decision set); any future
-decision set containing a nogood is pruned — the useful core of CDCL
-learning without a clause database. Candidate order is newest-first with
-yanked versions excluded; package selection uses minimum-remaining-values
-with name tie-breaking, so results are deterministic run to run.
-
-Markers (`os = "linux"`, `cfg(...)`, target-triple shorthand), optional
-dependencies, feature unification with `dep:` edges, and pre-release rules
-are all handled during replay.
-
 ### Content-addressed store
 
 ```text
 ~/.cache/skid/
-  cas/archives/sha256/<xx>/<hash>   whole .skdp files (0444)
+  cas/archives/sha256/<xx>/<hash>   whole archives (0444)
   cas/files/sha256/<xx>/<hash>       individual extracted files (0444/0555)
   cas/refs/<env>.txt                 which environments reference which hashes
   cas/global.lock                    RAII flock for the whole store
+  manifests/                         git checkout of the manifests repo
   http/<fnv64(url)>                  cached HTTP responses
   tmp/                               staging for atomic inserts
 ```
 
 Deduplication happens twice: an archive is stored once no matter how many
 projects install it, and individual *files* are keyed by SHA-256, so two
-library versions sharing 90 % of their bytes store those bytes once.
-`gc` walks the reference files (link counting alone would be wrong on CoW
-filesystems, where clones keep `st_nlink == 1`).
+versions sharing 90 % of their bytes store those bytes once. `gc` walks the
+reference files — link counting alone would be wrong on CoW filesystems,
+where clones keep `st_nlink == 1`.
 
 ### Materializer
 
 For every file: **reflink** (`FICLONE` / `clonefile` /
 `FSCTL_DUPLICATE_EXTENTS`) → **hardlink** (with `chmod 0555` and a
-link-break-and-copy when the executable bit disagrees) → **copy**. The
-whole tree is built in `.staging-<pid>-<nanos>` on the *same* filesystem as
-the destination and committed with a single `rename()`, so an interrupted
-install leaves the previous environment fully intact. Executables are also
-exposed as `env/bin/<name>`.
-
-### `.skdp` archives
-
-```text
-64 B header: "SKDP" | version | flags | entry_count | string table off/len
-             | data blob off | FNV-1a64 of stored blobs | meta off/len
-40 B × N central file table: path_off/len | mode | flags | data_off
-             | unpacked_size | stored_size
-string table (sorted relative paths) · embedded pkg.toml · data blobs
-```
-
-Packing is deterministic (lexicographic sort, fixed field order), paths are
-run through `safe_join` (no `..`, no absolute paths), each entry is
-deflate-compressed only when that actually shrinks it, and extraction fans
-out across CPU cores — parents are created sequentially first so workers
-never race on `mkdir`. The embedded manifest means reading a package's
-dependencies takes a header read and a few hundred bytes: no extraction.
+link-break-and-copy when the executable bit disagrees) → **copy**. The tree
+is built in `.staging-<pid>-<nanos>` on the *same* filesystem as the
+destination and committed with a single `rename()`, so an interrupted
+install leaves the previous state fully intact.
 
 ### Codecs
 
 * SHA-256 — streaming and one-shot, pure Rust, test-vector verified
 * FNV-1a64 (index + archive checksums), CRC-32 (gzip trailer)
 * RFC 1951 inflate: stored / fixed-Huffman / dynamic-Huffman blocks
-* fixed-Huffman LZ77 deflate with a stored-block fallback, `compress_if_better`
+* fixed-Huffman LZ77 deflate with a stored-block fallback
 * gzip container (compress + decompress)
 
 ### Networking
@@ -238,62 +249,100 @@ epoll is unavailable), `connect` + `EINPROGRESS` driven by an explicit
 deadline, a keep-alive connection pool, chunked transfer decoding, gzip
 content decoding, redirects, and an on-disk response cache for offline
 replays. `https://` is rejected with a clear message rather than silently
-downgraded — TLS is out of scope for this build.
+downgraded — TLS is out of scope for this build, so manifests are fetched
+with `git` (which handles TLS itself) and prebuilt URLs must be `http://` or
+local paths.
 
 ### CLI
 
 The parser is an explicit state machine over `OsString`s — `--flag`,
 `--flag=value`, clustered shorts (`-qv`), `-C/tmp`, `--` end-of-options —
-with precise errors (`unknown flag`, `requires a value`) and exit code 2
-for usage mistakes. Output goes through `ui.rs`, which renders colour,
-progress bars and aligned tables using `ioctl(TIOCGWINSZ)` for width and
-degrades to plain text when stdout is not a TTY or `NO_COLOR` is set.
+with precise errors and exit code 2 for usage mistakes. Output goes through
+`ui.rs`, which renders colour, progress bars and aligned tables using
+`ioctl(TIOCGWINSZ)` for width and degrades to plain text when stdout is not
+a TTY or `NO_COLOR` is set.
 
 ---
 
-## Measured numbers
+## Package set file
 
-| | |
-| --- | --- |
-| Binary | **660 296 B** stripped (`opt-level = "z"`, `lto`, `codegen-units = 1`, `panic = "abort"`) |
-| …of which `std` baseline | 332 592 B for a hello-world with the same profile |
-| Cold install (3 pkgs, 7 files) | ~70 ms wall |
-| Warm `sync` | ~60 ms wall |
-| Index open + solve + tree | ~8 ms wall |
-| Tests | 93 (88 unit + 5 integration), no warnings |
+`pkg.toml` is written by a human; `pkg.lock` is written by skid and is
+byte-for-byte deterministic. This is how you describe a *machine's* package
+set — the equivalent of a provisioned server's package list.
 
-The brief targeted 300–600 KiB; a `std` hello-world with this profile is
-already 333 KiB on this platform, so skid's own code costs ~330 KiB for the
-index, solver, codecs, HTTP client, TOML/JSON parsers and CLI together.
+```toml
+[package]
+name = "workstation"
+version = "0.1.0"
 
----
+[dependencies]
+htop = "^3.0"
+ripgrep = { version = "^14", features = ["fast"] }
 
-## Testing
+[target.'cfg(os = "linux")'.dependencies]
+linux-only = "*"
 
-```console
-$ cargo test          # 93 tests: unit tests in each module + tests/cli.rs
+[dev-dependencies]          # only with --include-dev
 ```
 
-`tests/cli.rs` drives the *built executable*: it runs `demo`, `install`,
-`tree`, `why`, `list`, `doctor`, `gc`, `sync`, `remove`, `pack` and asserts
-on exit codes, stderr messages and the files that end up on disk (including
-executing the materialized `env/bin/alpha`).
+Path and git dependencies are rejected — everything resolves through the
+manifests index.
 
-The network tests spawn a real single-threaded HTTP/1.1 server on
-`127.0.0.1:0` and cover keep-alive reuse (one TCP handshake for two
-requests), chunked bodies, gzip bodies, redirects, the response cache and
-event-loop timeouts.
+```text
+# skid lockfile v1 — machine-generated, do not edit
+version = 1
+root = "workstation"
+root_version = "0.1.0"
+
+[[package]]
+name = "htop"
+version = "3.3.0"
+url = "http://dl.example/htop-3.3.0-x86_64-glibc.tar.gz"
+sha256 = "8f…64 hex chars…"
+features = []
+deps = ["ncurses@6.5"]
+```
+
+The lockfile is **pre-flattened**: every package carries its resolved
+`name@version` edges, so `--locked --offline` verification needs no solver
+work at all.
+
+---
+
+## Building
+
+```console
+$ cargo build --release
+$ cargo test          # 100+ tests: unit tests per module + tests/cli.rs
+```
+
+Release profile: `opt-level = "z"`, `lto`, `codegen-units = 1`,
+`panic = "abort"`, `strip`. On this platform a stripped binary is ~645 KiB,
+of which ~333 KiB is the `std` hello-world baseline for the same profile —
+skid's own code (index, solver, codecs, HTTP client, TOML/JSON/.skoml
+parsers, CLI) costs ~310 KiB.
+
+`tests/cli.rs` drives the *built executable*: `demo`, `install`, `tree`,
+`why`, `list`, `doctor`, `gc`, `sync`, `remove`, `pack`, asserting on exit
+codes, stderr messages and the files that end up on disk — including
+executing the materialized binary. Network tests spawn a real single-threaded
+HTTP/1.1 server on `127.0.0.1:0` and cover keep-alive reuse, chunked bodies,
+gzip bodies, redirects, the response cache and event-loop timeouts.
+
+---
 
 ## Limitations
 
-* TLS is not implemented — `https://` registries are rejected, not
-  downgraded. Local file paths and `http://` work.
-* Registry-only: path and git dependencies are rejected at manifest parse
-  time.
-* IPv4 only (`gethostbyname`); no IPv6.
-* `epoll` is used on Linux; the `poll(2)` fallback keeps the loop working
-  in restricted containers. The `kqueue`/`WSAEventSelect` cfg paths are
-  scaffolded but not exercised here (Linux/aarch64 build host).
+* **No TLS in the HTTP client** — `https://` artifact URLs are rejected, not
+  downgraded. The manifests repo is fetched with `git`, which does its own
+  TLS. `http://` and local file paths work.
+* **IPv4 only** (`gethostbyname`); no IPv6.
+* **Source builds need the toolchain present** — `build.skoml` declares
+  `requires gcc` etc., and skid checks `PATH` before starting; it does not
+  install compilers for you.
+* `epoll` is used on Linux; the `poll(2)` fallback keeps the loop working in
+  restricted containers. The `kqueue`/`WSAEventSelect` cfg paths are
+  scaffolded but not exercised on this build host.
 
 ## Layout
 
@@ -306,14 +355,16 @@ src/
   sys.rs       mmap, flock, reflink/hardlink, ioctl, epoll bindings
   codec.rs     SHA-256, FNV-1a64, CRC-32, inflate/deflate, gzip
   semver.rs    versions, ranges, platform triples, target markers
-  manifest.rs  mini-TOML parser + typed manifest
+  manifest.rs  mini-TOML parser + typed package-set manifest
+  skoml.rs     English-like .skoml manifest dialect
+  manifests.rs A–Z manifests repo walk, search, index compilation
   json.rs      recursive-descent JSON (registry metadata)
   index.rs     binary index builder + zero-copy reader
   solver.rs    conflict-driven backtracking resolver
   lockfile.rs  deterministic pkg.lock
   store.rs     content-addressed store + gc + reference tracking
   linker.rs    plan → stage → link → atomic commit
-  skdp.rs      archive creator/reader/parallel extractor
+  skdp.rs      native archive creator/reader/parallel extractor
   net.rs       epoll event loop, connection pool, HTTP/1.1 client
 tests/cli.rs   end-to-end executable tests
 demo/          walkthrough script for the generated demo
@@ -321,4 +372,4 @@ demo/          walkthrough script for the generated demo
 
 ## License
 
-MIT OR Apache-2.0.
+Apache-2.0.

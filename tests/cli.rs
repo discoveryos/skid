@@ -230,6 +230,110 @@ fn pack_and_verify_roundtrip() {
 }
 
 #[test]
+fn manifests_repo_installs_system_wide() {
+    let dir = scratch("manifests");
+    let root = dir.to_str().unwrap();
+    let mroot = format!("{root}/skid-manifests");
+    let prefix = format!("{root}/opt");
+    let store = format!("{root}/cache");
+
+    // Build a real manifests repo (A–Z, three .skoml files each) from the
+    // demo's packages, shipping the artifacts inside the repo.
+    ok(&["demo", &format!("{root}/gen")]);
+    for (letter, pkg, ver) in [("A", "alpha", "1.0.0"), ("B", "beta", "1.2.0"), ("G", "gamma", "0.4.1")] {
+        let d = format!("{mroot}/manifests/{letter}/{pkg}");
+        std::fs::create_dir_all(&d).unwrap();
+        let deps = if pkg == "alpha" {
+            "depends on beta ^1.0\n"
+        } else if pkg == "beta" {
+            "depends on gamma ~0.4\nrequires gcc\nrequires make\n"
+        } else {
+            "requires cargo\n"
+        };
+        std::fs::write(
+            format!("{d}/src.skoml"),
+            format!("package is {pkg}\nversion is {ver}\n{deps}"),
+        )
+        .unwrap();
+        std::fs::write(format!("{d}/build.skoml"), "build with make\n").unwrap();
+        std::fs::write(
+            format!("{d}/release.skoml"),
+            format!("release is artifacts/{pkg}-{ver}.skdp\nmain executable is bin/{pkg}\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(format!("{mroot}/artifacts")).unwrap();
+        std::fs::copy(
+            format!("{root}/gen/registry/{pkg}-{ver}.skdp"),
+            format!("{mroot}/artifacts/{pkg}-{ver}.skdp"),
+        )
+        .unwrap();
+    }
+
+    // update-index compiles the manifests into the binary index
+    let out = ok(&[
+        "update-index",
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--offline",
+    ]);
+    assert!(out.contains("wrote"), "{out}");
+
+    // search finds a package by substring
+    let out = ok(&["search", "gam", "--manifests", &mroot, "--store", &store]);
+    assert!(out.contains("gamma"), "{out}");
+
+    // install it into a user prefix (no sudo: --prefix is user-local)
+    let out = ok(&[
+        "install",
+        "alpha",
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--prefix",
+        &prefix,
+        "--offline",
+    ]);
+    assert!(out.contains("installed"), "{out}");
+
+    // transitive deps landed, and the main executable is on PATH
+    for f in [
+        "alpha-1.0.0/share/alpha.txt",
+        "beta-1.2.0/lib/beta.txt",
+        "gamma-0.4.1/lib/gamma.txt",
+        "bin/alpha",
+    ] {
+        assert!(Path::new(&prefix).join(f).exists(), "{f} installed");
+    }
+    let ran = Command::new(format!("{prefix}/bin/alpha")).output().expect("run alpha");
+    assert!(ran.status.success());
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "alpha 1.0.0");
+
+    // an unknown package is a clean error naming it
+    let out = run(&[
+        "install",
+        "nosuchpkg",
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--prefix",
+        &prefix,
+        "--offline",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("nosuchpkg"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bad_inputs_produce_useful_errors() {
     let dir = scratch("errors");
     let root = dir.to_str().unwrap();

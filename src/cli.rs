@@ -20,6 +20,7 @@ use crate::index::{self, IndexView};
 use crate::linker::{self, PlanEntry};
 use crate::lockfile::Lockfile;
 use crate::manifest::Manifest;
+use crate::manifests;
 use crate::net::HttpClient;
 use crate::semver::Platform;
 use crate::skdp;
@@ -52,6 +53,8 @@ pub enum Cmd {
     Why,
     List,
     Demo,
+    Search,
+    UpdateIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +68,10 @@ pub struct Args {
     pub registry: Option<String>,
     pub store: Option<PathBuf>,
     pub env: Option<PathBuf>,
+    /// manifests checkout (`--manifests`).
+    pub manifests: Option<PathBuf>,
+    /// system install prefix (`--prefix`, default `/opt/skid`).
+    pub prefix: Option<PathBuf>,
     pub offline: bool,
     pub locked: bool,
     pub frozen: bool,
@@ -91,6 +98,8 @@ impl Default for Args {
             registry: None,
             store: None,
             env: None,
+            manifests: None,
+            prefix: None,
             offline: false,
             locked: false,
             frozen: false,
@@ -142,6 +151,8 @@ const VALUE_FLAGS: &[(&str, &'static str)] = &[
     ("--registry", "registry"),
     ("--store", "store"),
     ("--env", "env"),
+    ("--manifests", "manifests"),
+    ("--prefix", "prefix"),
     ("--features", "features"),
     ("--target", "target"),
     ("-C", "dir"),
@@ -275,6 +286,8 @@ fn command_from_name(name: &str) -> Option<Cmd> {
         "why" => Cmd::Why,
         "list" | "ls" => Cmd::List,
         "demo" => Cmd::Demo,
+        "search" | "find" => Cmd::Search,
+        "update-index" | "refresh" => Cmd::UpdateIndex,
         _ => return None,
     })
 }
@@ -291,6 +304,8 @@ fn set_value(args: &mut Args, flag: &str, value: &str) -> Result<(), String> {
         "--registry" => args.registry = Some(value.to_string()),
         "--store" => args.store = Some(PathBuf::from(value)),
         "--env" => args.env = Some(PathBuf::from(value)),
+        "--manifests" => args.manifests = Some(PathBuf::from(value)),
+        "--prefix" => args.prefix = Some(PathBuf::from(value)),
         "--target" => args.target = Some(value.to_string()),
         "--features" => {
             for f in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -323,11 +338,15 @@ pub fn run<I: IntoIterator<Item = OsString>>(items: I) -> ExitCode {
         }
     };
 
-    // `index build` / `index verify` are subcommands of `index`.
+    // `index build` / `index verify` / `index update` are subcommands of `index`.
     if args.cmd == Cmd::IndexBuild {
         match args.positional.first().map(String::as_str) {
             Some("verify") => {
                 args.cmd = Cmd::IndexVerify;
+                args.positional.remove(0);
+            }
+            Some("update") => {
+                args.cmd = Cmd::UpdateIndex;
                 args.positional.remove(0);
             }
             Some("build") => {
@@ -377,25 +396,31 @@ fn dispatch(args: &Args, ui: &Ui) -> Result<(), String> {
         Cmd::Why => cmd_why(args, ui),
         Cmd::List => cmd_list(args, ui),
         Cmd::Demo => cmd_demo(args, ui),
+        Cmd::Search => cmd_search(args, ui),
+        Cmd::UpdateIndex => cmd_update_index(args, ui),
     }
 }
 
 const USAGE: &str = "\
-skid — a zero-dependency package manager
+skid — a system package manager for Linux
 
 USAGE:
     skid <command> [options] [args]
 
 COMMANDS:
     init                create a starter pkg.toml
+    install <pkg>…      update index, resolve and install system-wide (sudo)
     install             resolve, fetch and materialize ./env (alias: i)
     remove <pkg>        drop a dependency from pkg.toml and reinstall
+    search <term>       search the manifests repository
+    update-index        git pull the manifests and rebuild the index
     sync                reinstall exactly what pkg.lock says
     update              re-resolve and refresh pkg.lock
     gc [--dry-run]      garbage-collect the content-addressed store
-    index build <dir>   build the binary index from a registry directory
+    index build <dir>   build the binary index from manifests or a registry
     index verify        validate the index file in place
-    pack <dir> [-o f]   pack a directory into a .skdp archive
+    index update        alias for update-index
+    pack <dir> [-o f]   pack a directory into .skdp / .tar / .tar.gz
     unlock              remove pkg.lock (re-resolve on next install)
     doctor              diagnose store, index, env and filesystem
     tree                print the resolved dependency tree
@@ -839,7 +864,226 @@ fn install_pipeline(args: &Args, ui: &Ui, relock: bool) -> Result<(), String> {
 }
 
 fn cmd_install(args: &Args, ui: &Ui) -> Result<(), String> {
+    // `skid install <pkg>…` is the system-wide path (apt/apk style).
+    // Bare `skid install` keeps the project-local ./env behaviour.
+    if !args.pos(0).is_empty() {
+        return system_install(args, ui);
+    }
     install_pipeline(args, ui, false)
+}
+
+/// Can we create `dir` and drop a file in it right now?
+fn dir_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".skid-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// System installs land in `/opt/skid` and `/usr/local/bin`, which are not
+/// writable by unprivileged users — so re-exec under `sudo` once, with a
+/// guard env var to prevent a loop. An explicit `--prefix` is taken as a
+/// user-local install and never triggers sudo.
+fn ensure_sudo(prefix: &Path, bindir: &Path) -> Result<bool, String> {
+    if dir_writable(prefix) && dir_writable(bindir) {
+        return Ok(false); // already privileged, or a user-local prefix
+    }
+    if std::env::var_os("SKID_SUDO").is_some() {
+        return Err(format!(
+            "permission denied writing {} (re-run with sudo)",
+            prefix.display()
+        ));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("locate binary: {e}"))?;
+    ui_step_sudo();
+    let st = std::process::Command::new("sudo")
+        .arg("-E")
+        .arg(&exe)
+        .args(std::env::args_os().skip(1))
+        .env("SKID_SUDO", "1")
+        .status()
+        .map_err(|e| format!("sudo: {e} (installing to {} needs root)", prefix.display()))?;
+    if st.success() {
+        std::process::exit(0);
+    }
+    std::process::exit(st.code().unwrap_or(1));
+    #[allow(unreachable_code)]
+    Ok(true)
+}
+
+fn ui_step_sudo() {
+    eprintln!("→ elevated privileges required (sudo)");
+}
+
+/// `skid install <pkg>…` — update the index, find the package, install it
+/// system-wide under `<prefix>/<name>-<version>` and link its main
+/// executable into `/usr/local/bin`.
+fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
+    let wanted: Vec<String> = args.pos(0).to_vec();
+    let store = store_root(args)?;
+    let prefix = args
+        .prefix
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/opt/skid"));
+    // An explicit --prefix is a user-local install: binaries go inside it.
+    // The default system prefix links into /usr/local/bin like apt does.
+    let bindir = match &args.prefix {
+        Some(_) => prefix.join("bin"),
+        None => PathBuf::from("/usr/local/bin"),
+    };
+
+    // 1. sudo first — the rest of the run writes to system paths.
+    let _reexeced = ensure_sudo(&prefix, &bindir)?;
+
+    // 2. update the index from the manifests repo (unless told not to).
+    let idx_path = if let Some(p) = &args.index {
+        p.clone()
+    } else if args.offline {
+        store.root().join("index.skididx")
+    } else {
+        cmd_update_index(args, ui)?;
+        match &args.index {
+            Some(p) => p.clone(),
+            None => store.root().join("index.skididx"),
+        }
+    };
+
+    // 3. search the manifests so the user sees what was picked.
+    let mroot = manifests::repo_dir(&args.manifests, store.root());
+    if mroot.exists() {
+        for w in &wanted {
+            let name = w.split('@').next().unwrap_or(w);
+            match manifests::find(&mroot, name)? {
+                Some(e) => ui.step(&format!(
+                    "found {} {} in {}",
+                    e.name,
+                    e.skoml.version.as_deref().unwrap_or("?"),
+                    e.dir.display()
+                )),
+                None => return Err(format!("no package named '{name}' in the manifests")),
+            }
+        }
+    }
+
+    // 4. resolve: one synthetic root manifest depending on the wanted pkgs.
+    let idx = open_index(&idx_path)?;
+    let mut m = Manifest {
+        name: "skid-system".to_string(),
+        version: "0.0.0".to_string(),
+        description: None,
+        license: None,
+        deps: Vec::new(),
+        features: Vec::new(),
+        registry: None,
+        index: None,
+    };
+    for w in &wanted {
+        let (name, req) = match w.split_once('@') {
+            Some((n, r)) => (n.to_string(), r.to_string()),
+            None => (w.clone(), "*".to_string()),
+        };
+        m.deps.push(crate::manifest::DepSpec {
+            name,
+            req,
+            optional: false,
+            features: Vec::new(),
+            default_features: true,
+            kind: crate::manifest::DepKind::Normal,
+            marker: crate::semver::Marker::none(),
+        });
+    }
+    ui.step("resolving dependencies");
+    let res = solver::solve(&idx, &m, &solve_options(args)).map_err(report_solve_error)?;
+    let lock = Lockfile::from_resolution(&idx, &m.name, &m.version, &res);
+    if args.dry_run {
+        ui.heading("dry run — would install:");
+        for p in &lock.packages {
+            ui.line(&format!("  {}@{}", p.name, p.version));
+        }
+        return Ok(());
+    }
+
+    // 5. fetch + plan.
+    ui.step(&format!("fetching {} package(s)", lock.packages.len()));
+    let mut plan: Vec<PlanEntry> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut archive_hashes: BTreeSet<String> = BTreeSet::new();
+    for p in &lock.packages {
+        if !seen.insert((p.name.clone(), p.version.clone())) {
+            continue;
+        }
+        let label = format!("{}@{}", p.name, p.version);
+        let (path, sha) = ensure_archive(ui, &store, args.offline, &p.url, &p.sha256, &label)?;
+        if is_sha256(&sha) {
+            archive_hashes.insert(sha.clone());
+        }
+        let sha = if sha.is_empty() {
+            crate::codec::sha256_file(&path)
+                .map(|d| crate::codec::hex(&d))
+                .map_err(|e| format!("{label}: {e}"))?
+        } else {
+            sha
+        };
+        plan.extend(
+            linker::plan_package(&store, &path, &p.name, &p.version, &sha)
+                .map_err(|e| format!("unpack {label}: {e}"))?,
+        );
+    }
+    if !ui.quiet {
+        ui.progress_done();
+    }
+
+    // 6. materialize into the prefix (two-phase atomic commit).
+    ui.step(&format!("installing to {}", prefix.display()));
+    let meta = format!("root = \"skid-system\"\nroot_version = \"0.0.0\"\n");
+    let report = linker::materialize(&store, &prefix, &plan, &meta)
+        .map_err(|e| format!("install to {}: {e}", prefix.display()))?;
+
+    // 7. expose every executable on PATH via /usr/local/bin symlinks.
+    let mut linked = 0usize;
+    if dir_writable(&bindir) {
+        for e in &plan {
+            let Some(exe) = &e.env_rel.split('/').last() else {
+                continue;
+            };
+            // only real executables, not data files that happen to be last
+            if !e.env_rel.contains("/bin/") && !e.env_rel.contains("/sbin/") {
+                continue;
+            }
+            let target = prefix.join(&e.env_rel);
+            let link = bindir.join(exe);
+            let _ = std::fs::remove_file(&link);
+            if std::os::unix::fs::symlink(&target, &link).is_ok() {
+                linked += 1;
+                ui.debug(&format!("{} -> {}", link.display(), target.display()));
+            }
+        }
+    }
+
+    let mut hashes: BTreeSet<String> = plan.iter().map(|e| e.hash.clone()).collect();
+    hashes.extend(archive_hashes);
+    store
+        .register_env(&prefix, &hashes)
+        .map_err(|e| format!("register env: {e}"))?;
+
+    let bytes: u64 = plan.iter().map(|e| e.size).sum();
+    ui.success(&format!(
+        "installed {} package(s), {} file(s), {} in {}ms",
+        lock.packages.len(),
+        report.files,
+        ui::human_bytes(bytes),
+        ui.elapsed().as_millis()
+    ));
+    ui.info(&format!("prefix:   {}", prefix.display()));
+    ui.info(&format!("binaries: {} ({linked} link(s))", bindir.display()));
+    Ok(())
 }
 
 fn cmd_update(args: &Args, ui: &Ui) -> Result<(), String> {
@@ -964,6 +1208,123 @@ fn cmd_gc(args: &Args, ui: &Ui) -> Result<(), String> {
         "store now holds {count} object(s), {}",
         ui::human_bytes(bytes)
     ));
+    Ok(())
+}
+
+/// `skid search <term>` — find packages in the manifests repository.
+fn cmd_search(args: &Args, ui: &Ui) -> Result<(), String> {
+    let term = args
+        .pos(0)
+        .first()
+        .ok_or_else(|| "usage: skid search <term>".to_string())?;
+    let store = store_root(args)?;
+    let root = manifests::repo_dir(&args.manifests, store.root());
+    if !root.exists() {
+        return Err(format!(
+            "no manifests at {} — run `skid update-index` first",
+            root.display()
+        ));
+    }
+    let hits = manifests::search(&root, term)?;
+    if hits.is_empty() {
+        ui.info(&format!("no packages match '{term}'"));
+        return Ok(());
+    }
+    ui.heading(&format!("{} match(es) for '{}'", hits.len(), term));
+    for e in &hits {
+        let ver = e.skoml.version.as_deref().unwrap_or("?");
+        let src = e.skoml.source.as_deref().unwrap_or("-");
+        ui.line(&format!("  {:<24} {:<10} {}", e.name, ver, src));
+    }
+    Ok(())
+}
+
+/// `skid update-index` — `git pull` the manifests repo, rebuild the binary index.
+fn cmd_update_index(args: &Args, ui: &Ui) -> Result<(), String> {
+    let store = store_root(args)?;
+    let dir = manifests::repo_dir(&args.manifests, store.root());
+    let url = match &args.registry {
+        Some(r) => r.clone(),
+        None => std::env::var("SKID_REGISTRY").unwrap_or_else(|_| {
+            "https://github.com/discoveryos/skid-manifests".to_string()
+        }),
+    };
+
+    if dir.join(".git").is_dir() {
+        ui.step(&format!("updating {}", dir.display()));
+        let st = std::process::Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "pull", "--ff-only"])
+            .status()
+            .map_err(|e| format!("git pull: {e} (is git installed?)"))?;
+        if !st.success() {
+            return Err(format!("git pull failed ({st})"));
+        }
+    } else if dir.join("manifests").is_dir() || looks_like_manifests(&dir) {
+        ui.info(&format!("using local manifests at {}", dir.display()));
+    } else {
+        if args.offline {
+            return Err(format!(
+                "--offline: no manifests checkout at {} and no network",
+                dir.display()
+            ));
+        }
+        ui.step(&format!("cloning {url}"));
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let st = std::process::Command::new("git")
+            .args(["clone", "--depth", "1", &url, &dir.to_string_lossy()])
+            .status()
+            .map_err(|e| format!("git clone: {e} (is git installed?)"))?;
+        if !st.success() {
+            return Err(format!("git clone failed ({st})"));
+        }
+    }
+
+    build_index_from_manifests(args, ui, &dir, &store)
+}
+
+/// Does `dir` already contain `manifests/<letter>/<pkg>/*.skoml`?
+fn looks_like_manifests(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                let p = e.path();
+                p.is_dir()
+                    && std::fs::read_dir(&p)
+                        .map(|inner| {
+                            inner.flatten().any(|d| d.path().join("src.skoml").is_file())
+                        })
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Compile a manifests checkout into `<store>/index.skididx`.
+fn build_index_from_manifests(
+    args: &Args,
+    ui: &Ui,
+    dir: &Path,
+    store: &Store,
+) -> Result<(), String> {
+    ui.step(&format!("building index from {}", dir.display()));
+    let bytes = manifests::build_index(dir, "").map_err(|e| format!("index: {e}"))?;
+    let out = match &args.index {
+        Some(p) => p.clone(),
+        None => store.root().join("index.skididx"),
+    };
+    if args.dry_run {
+        ui.success(&format!("dry run: index would be {} bytes", bytes.len()));
+        return Ok(());
+    }
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = out.with_extension("tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &out).map_err(|e| format!("rename: {e}"))?;
+    ui.success(&format!("wrote {} ({} bytes)", out.display(), bytes.len()));
     Ok(())
 }
 
