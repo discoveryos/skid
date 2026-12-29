@@ -1,0 +1,2030 @@
+//! cli.rs — the hand-rolled argument parser and every `skid` subcommand.
+//!
+//! The parser is an explicit state machine over `OsString`s (no `clap`):
+//!
+//! ```text
+//!   Normal --(long/short)--> FlagSeen --value--> Normal
+//!                          \--needs value--> ExpectValue --> Normal
+//! ```
+//!
+//! It understands `--flag`, `--flag=value`, `--flag value`, clustered short
+//! flags (`-qv`), `--` end-of-options, and reports precise usage errors
+//! (`unknown flag`, `missing value`, ...) instead of panicking.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::index::{self, IndexView};
+use crate::linker::{self, PlanEntry};
+use crate::lockfile::Lockfile;
+use crate::manifest::Manifest;
+use crate::net::HttpClient;
+use crate::semver::Platform;
+use crate::skdp;
+use crate::solver::{self, SolveError, SolveErrorKind, SolveOptions};
+use crate::store::Store;
+use crate::ui::{self, Ui};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ===========================================================================
+// Commands + options
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cmd {
+    Help,
+    Version,
+    Init,
+    Install,
+    Remove,
+    Sync,
+    Update,
+    Gc,
+    IndexBuild,
+    IndexVerify,
+    Pack,
+    Unlock,
+    Doctor,
+    Tree,
+    Why,
+    List,
+    Demo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub cmd: Cmd,
+    pub positional: Vec<String>,
+    pub manifest: Option<PathBuf>,
+    pub dir: Option<PathBuf>,
+    pub index: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub registry: Option<String>,
+    pub store: Option<PathBuf>,
+    pub env: Option<PathBuf>,
+    pub offline: bool,
+    pub locked: bool,
+    pub frozen: bool,
+    pub include_dev: bool,
+    pub include_build: bool,
+    pub features: Vec<String>,
+    pub no_default_features: bool,
+    pub target: Option<String>,
+    pub json: bool,
+    pub dry_run: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Args {
+            cmd: Cmd::Help,
+            positional: Vec::new(),
+            manifest: None,
+            dir: None,
+            index: None,
+            output: None,
+            registry: None,
+            store: None,
+            env: None,
+            offline: false,
+            locked: false,
+            frozen: false,
+            include_dev: false,
+            include_build: false,
+            features: Vec::new(),
+            no_default_features: false,
+            target: None,
+            json: false,
+            dry_run: false,
+            quiet: false,
+            verbose: false,
+        }
+    }
+}
+
+impl Args {
+    /// Every positional after the subcommand name.
+    fn pos(&self, from: usize) -> &[String] {
+        if self.positional.len() > from {
+            &self.positional[from..]
+        } else {
+            &[]
+        }
+    }
+}
+
+// ===========================================================================
+// Parser
+// ===========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+    /// Reading tokens normally.
+    Normal,
+    /// Previous token was a flag that requires a value.
+    ExpectValue(&'static str),
+    /// After `--`: everything is positional.
+    Trailing,
+}
+
+/// Flags that consume the next token as their value.
+const VALUE_FLAGS: &[(&str, &'static str)] = &[
+    ("--manifest", "manifest"),
+    ("-m", "manifest"),
+    ("--index", "index"),
+    ("--output", "output"),
+    ("-o", "output"),
+    ("--registry", "registry"),
+    ("--store", "store"),
+    ("--env", "env"),
+    ("--features", "features"),
+    ("--target", "target"),
+    ("-C", "dir"),
+];
+
+/// Parse an argv tail (program name already removed).
+pub fn parse_args<I: IntoIterator<Item = OsString>>(items: I) -> Result<Args, String> {
+    let tokens: Vec<String> = items
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+
+    let mut args = Args::default();
+    let mut state = State::Normal;
+    let mut cmd_seen = false;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].clone();
+        i += 1;
+
+        match state {
+            State::ExpectValue(flag) => {
+                set_value(&mut args, flag, &tok)?;
+                state = State::Normal;
+                continue;
+            }
+            State::Trailing => {
+                args.positional.push(tok);
+                continue;
+            }
+            State::Normal => {}
+        }
+
+        if tok == "--" {
+            state = State::Trailing;
+            continue;
+        }
+
+        // Long flags, possibly `--k=v`.
+        if let Some(body) = tok.strip_prefix("--") {
+            let (name, inline) = match body.split_once('=') {
+                Some((n, v)) => (format!("--{n}"), Some(v.to_string())),
+                None => (tok.clone(), None),
+            };
+            if let Some((flag, _)) = VALUE_FLAGS.iter().find(|(f, _)| *f == name) {
+                match inline {
+                    Some(v) => set_value(&mut args, flag, &v)?,
+                    None => state = State::ExpectValue(flag),
+                }
+                continue;
+            }
+            match name.as_str() {
+                "--help" => args.cmd = Cmd::Help,
+                "--version" => args.cmd = Cmd::Version,
+                "--offline" => args.offline = true,
+                "--locked" => args.locked = true,
+                "--frozen" => args.frozen = true,
+                "--include-dev" => args.include_dev = true,
+                "--include-build" => args.include_build = true,
+                "--no-default-features" => args.no_default_features = true,
+                "--json" => args.json = true,
+                "--dry-run" => args.dry_run = true,
+                "--quiet" | "-q" => args.quiet = true,
+                "--verbose" => args.verbose = true,
+                other => return Err(format!("unknown flag '{other}' (try `skid --help`)")),
+            }
+            continue;
+        }
+
+        // Short flags (clustered): -qv, -m value handled by VALUE_FLAGS.
+        if tok.len() > 1 && tok.starts_with('-') {
+            let chars: Vec<char> = tok[1..].chars().collect();
+            let mut ci = 0;
+            while ci < chars.len() {
+                let flag = format!("-{}", chars[ci]);
+                if let Some((f, _)) = VALUE_FLAGS.iter().find(|(x, _)| *x == flag) {
+                    // rest of the cluster is the value, else next token
+                    let rest: String = chars[ci + 1..].iter().collect();
+                    if rest.is_empty() {
+                        state = State::ExpectValue(f);
+                    } else {
+                        set_value(&mut args, f, &rest)?;
+                    }
+                    break;
+                }
+                match chars[ci] {
+                    'h' => args.cmd = Cmd::Help,
+                    'V' => args.cmd = Cmd::Version,
+                    'q' => args.quiet = true,
+                    'v' => args.verbose = true,
+                    'y' => {} // accepted: confirm-everything is the default
+                    c => return Err(format!("unknown flag '-{c}' (try `skid --help`)")),
+                }
+                ci += 1;
+            }
+            continue;
+        }
+
+        // First bare word selects the subcommand.
+        if !cmd_seen {
+            args.cmd = command_from_name(&tok)
+                .ok_or_else(|| format!("unknown command '{tok}' (try `skid --help`)"))?;
+            cmd_seen = true;
+        } else {
+            args.positional.push(tok);
+        }
+    }
+
+    if let State::ExpectValue(flag) = state {
+        return Err(format!("flag '{flag}' requires a value"));
+    }
+    Ok(args)
+}
+
+fn command_from_name(name: &str) -> Option<Cmd> {
+    Some(match name {
+        "help" | "--help" | "-h" => Cmd::Help,
+        "version" | "--version" | "-V" => Cmd::Version,
+        "init" => Cmd::Init,
+        "install" | "i" => Cmd::Install,
+        "remove" | "rm" | "uninstall" => Cmd::Remove,
+        "sync" => Cmd::Sync,
+        "update" | "up" => Cmd::Update,
+        "gc" | "garbage-collect" => Cmd::Gc,
+        "index" => Cmd::IndexBuild, // refined below by subcommand
+        "pack" => Cmd::Pack,
+        "unlock" => Cmd::Unlock,
+        "doctor" => Cmd::Doctor,
+        "tree" => Cmd::Tree,
+        "why" => Cmd::Why,
+        "list" | "ls" => Cmd::List,
+        "demo" => Cmd::Demo,
+        _ => return None,
+    })
+}
+
+fn set_value(args: &mut Args, flag: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("flag '{flag}' requires a value"));
+    }
+    match flag {
+        "--manifest" | "-m" => args.manifest = Some(PathBuf::from(value)),
+        "-C" => args.dir = Some(PathBuf::from(value)),
+        "--index" => args.index = Some(PathBuf::from(value)),
+        "--output" | "-o" => args.output = Some(PathBuf::from(value)),
+        "--registry" => args.registry = Some(value.to_string()),
+        "--store" => args.store = Some(PathBuf::from(value)),
+        "--env" => args.env = Some(PathBuf::from(value)),
+        "--target" => args.target = Some(value.to_string()),
+        "--features" => {
+            for f in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !args.features.iter().any(|x| x == f) {
+                    args.features.push(f.to_string());
+                }
+            }
+        }
+        other => return Err(format!("flag '{other}' does not take a value")),
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Entry point
+// ===========================================================================
+
+pub fn run<I: IntoIterator<Item = OsString>>(items: I) -> ExitCode {
+    let mut items: Vec<OsString> = items.into_iter().collect();
+    if !items.is_empty() {
+        items.remove(0); // program name
+    }
+
+    let mut args = match parse_args(items) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e}");
+            eprintln!("\n{}", USAGE);
+            return ExitCode::from(2);
+        }
+    };
+
+    // `index build` / `index verify` are subcommands of `index`.
+    if args.cmd == Cmd::IndexBuild {
+        match args.positional.first().map(String::as_str) {
+            Some("verify") => {
+                args.cmd = Cmd::IndexVerify;
+                args.positional.remove(0);
+            }
+            Some("build") => {
+                args.positional.remove(0);
+            }
+            _ => {}
+        }
+    }
+
+    if args.cmd == Cmd::Help {
+        print!("{}", USAGE);
+        return ExitCode::SUCCESS;
+    }
+    if args.cmd == Cmd::Version {
+        println!("skid {VERSION}");
+        return ExitCode::SUCCESS;
+    }
+
+    let ui = Ui::new(args.quiet, args.verbose);
+    let result = dispatch(&args, &ui);
+    ui.clear_progress();
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            ui.error(&e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(args: &Args, ui: &Ui) -> Result<(), String> {
+    match args.cmd {
+        Cmd::Help | Cmd::Version => Ok(()),
+        Cmd::Init => cmd_init(args, ui),
+        Cmd::Install => cmd_install(args, ui),
+        Cmd::Remove => cmd_remove(args, ui),
+        Cmd::Sync => cmd_sync(args, ui),
+        Cmd::Update => cmd_update(args, ui),
+        Cmd::Gc => cmd_gc(args, ui),
+        Cmd::IndexBuild => cmd_index_build(args, ui),
+        Cmd::IndexVerify => cmd_index_verify(args, ui),
+        Cmd::Pack => cmd_pack(args, ui),
+        Cmd::Unlock => cmd_unlock(args, ui),
+        Cmd::Doctor => cmd_doctor(args, ui),
+        Cmd::Tree => cmd_tree(args, ui),
+        Cmd::Why => cmd_why(args, ui),
+        Cmd::List => cmd_list(args, ui),
+        Cmd::Demo => cmd_demo(args, ui),
+    }
+}
+
+const USAGE: &str = "\
+skid — a zero-dependency package manager
+
+USAGE:
+    skid <command> [options] [args]
+
+COMMANDS:
+    init                create a starter pkg.toml
+    install             resolve, fetch and materialize ./env (alias: i)
+    remove <pkg>        drop a dependency from pkg.toml and reinstall
+    sync                reinstall exactly what pkg.lock says
+    update              re-resolve and refresh pkg.lock
+    gc [--dry-run]      garbage-collect the content-addressed store
+    index build <dir>   build the binary index from a registry directory
+    index verify        validate the index file in place
+    pack <dir> [-o f]   pack a directory into a .skdp archive
+    unlock              remove pkg.lock (re-resolve on next install)
+    doctor              diagnose store, index, env and filesystem
+    tree                print the resolved dependency tree
+    why <pkg>           explain why a package is in the graph
+    list                list packages materialized in the environment
+    demo [dir]          generate a self-contained demo registry + project
+
+OPTIONS:
+    -m, --manifest <f>  manifest path (default: ./pkg.toml)
+    -C <dir>            change directory first
+    --index <f>         binary index path (or $SKID_INDEX)
+    --registry <url>    registry base URL (or manifest [skid].registry)
+    --store <dir>       CAS root (or $SKID_CACHE, default ~/.cache/skid)
+    --env <dir>         environment directory (or $SKID_ENV, default ./env)
+    --offline           never touch the network
+    --locked            fail if pkg.lock is missing or out of date
+    --frozen            like --locked, and never rewrite pkg.lock
+    --features <a,b>    extra root features
+    --no-default-features
+    --include-dev       solve [dev-dependencies] too
+    --include-build     solve [build-dependencies] too
+    --target <triple>   resolve for another platform
+    --json              machine-readable output where supported
+    --dry-run           plan only; change nothing
+    -q, --quiet         minimal output
+    -v, --verbose       debug output
+    -h, --help          this text
+    -V, --version       print version
+";
+
+// ===========================================================================
+// Shared plumbing
+// ===========================================================================
+
+fn workspace(args: &Args) -> PathBuf {
+    args.dir.clone().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The manifest path: `-m` wins, else `<workspace>/pkg.toml`.
+fn manifest_path(args: &Args) -> PathBuf {
+    match &args.manifest {
+        Some(p) => {
+            if p.is_absolute() {
+                p.clone()
+            } else {
+                workspace(args).join(p)
+            }
+        }
+        None => workspace(args).join("pkg.toml"),
+    }
+}
+
+fn lock_path(args: &Args) -> PathBuf {
+    manifest_path(args).with_file_name("pkg.lock")
+}
+
+fn store_root(args: &Args) -> Result<Store, String> {
+    match &args.store {
+        Some(p) => Store::open(&p).map_err(|e| format!("store {}: {e}", p.display())),
+        None => {
+            if let Some(p) = std::env::var_os("SKID_CACHE") {
+                return Store::open(Path::new(&p))
+                    .map_err(|e| format!("store {}: {e}", PathBuf::from(p).display()));
+            }
+            Store::open_default().map_err(|e| format!("open store: {e}"))
+        }
+    }
+}
+
+fn env_dir(args: &Args) -> PathBuf {
+    if let Some(p) = &args.env {
+        return p.clone();
+    }
+    if let Some(p) = std::env::var_os("SKID_ENV") {
+        return PathBuf::from(p);
+    }
+    workspace(args).join("env")
+}
+
+fn load_manifest(args: &Args) -> Result<(PathBuf, Manifest), String> {
+    let path = manifest_path(args);
+    if !path.is_file() {
+        return Err(format!(
+            "no manifest at {} (run `skid init`)",
+            path.display()
+        ));
+    }
+    let m = Manifest::load(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((path, m))
+}
+
+/// Resolve the index file location: flag > env > manifest > store default.
+fn index_path(args: &Args, m: &Manifest, store: &Store) -> PathBuf {
+    if let Some(p) = &args.index {
+        return p.clone();
+    }
+    if let Some(p) = std::env::var_os("SKID_INDEX") {
+        return PathBuf::from(p);
+    }
+    if let Some(p) = &m.index {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() {
+            return pb;
+        }
+        return workspace(args).join(pb);
+    }
+    store.root().join("index.skididx")
+}
+
+fn open_index(path: &Path) -> Result<IndexView, String> {
+    if !path.is_file() {
+        return Err(format!(
+            "index not found at {} — run `skid index build <registry-dir>` or pass --index",
+            path.display()
+        ));
+    }
+    IndexView::open(path)
+}
+
+fn solve_options(args: &Args) -> SolveOptions {
+    let platform = match &args.target {
+        Some(t) => Platform::from_triple(t),
+        None => Platform::host(),
+    };
+    SolveOptions {
+        platform,
+        include_dev: args.include_dev,
+        include_build: args.include_build,
+        features: args.features.clone(),
+        default_features: !args.no_default_features,
+    }
+}
+
+fn report_solve_error(e: SolveError) -> String {
+    let mut out = String::new();
+    match &e.kind {
+        SolveErrorKind::Conflict { reason } => {
+            out.push_str(&format!("cannot resolve dependencies: {reason}"));
+        }
+        other => out.push_str(&format!("cannot resolve dependencies: {other:?}")),
+    }
+    if e.chain.len() > 1 {
+        out.push_str("\n  conflict chain:");
+        for link in &e.chain {
+            out.push_str(&format!("\n    {link}"));
+        }
+    }
+    out
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// ===========================================================================
+// Archive fetching
+// ===========================================================================
+
+/// Make sure the archive for `url`/`sha` is available locally, returning the
+/// path to read the package from (inside the CAS when the checksum is known).
+fn ensure_archive(
+    ui: &Ui,
+    store: &Store,
+    offline: bool,
+    url: &str,
+    sha: &str,
+    label: &str,
+) -> Result<(PathBuf, String), String> {
+    let want_cas = is_sha256(sha);
+    if want_cas && store.has_archive(sha) {
+        return Ok((store.archive_path_for(sha), sha.to_string()));
+    }
+    if url.is_empty() {
+        return Err(format!("{label}: registry entry has no download URL"));
+    }
+
+    let (bytes, local_path): (Option<Vec<u8>>, Option<PathBuf>) = if url.starts_with("http://") || url.starts_with("https://")
+    {
+        let cache = store.root().join("http");
+        if offline {
+            match crate::net::cache_get(&cache, url) {
+                Some(b) => (Some(b), None),
+                None => {
+                    return Err(format!(
+                        "--offline: {label} not in the HTTP cache ({url}); run once without --offline"
+                    ))
+                }
+            }
+        } else {
+            match crate::net::cache_get(&cache, url) {
+                Some(b) => (Some(b), None),
+                None => {
+                    let mut client = HttpClient::new();
+                    ui.debug(&format!("GET {url}"));
+                    let resp = client
+                        .get(url)
+                        .map_err(|e| format!("fetch {url}: {e}"))?;
+                    if !resp.is_success() {
+                        return Err(format!(
+                            "fetch {url}: HTTP {} {}",
+                            resp.status, resp.reason
+                        ));
+                    }
+                    let body = resp.body;
+                    crate::net::cache_put(&cache, url, &body)
+                        .map_err(|e| format!("cache {url}: {e}"))?;
+                    (Some(body), None)
+                }
+            }
+        }
+    } else if url.contains("://") {
+        return Err(format!(
+            "{label}: unsupported URL scheme in '{url}' (http:// only)"
+        ));
+    } else {
+        // Local filesystem path (demo / air-gapped registries).
+        let p = PathBuf::from(url);
+        if !p.is_file() {
+            if offline {
+                return Err(format!("--offline: archive missing at {}", p.display()));
+            }
+            return Err(format!("archive not found at {}", p.display()));
+        }
+        (None, Some(p))
+    };
+
+    // Stage a copy so the source (registry checkout) is never moved away.
+    let tmp = store
+        .root()
+        .join("tmp")
+        .join(format!("dl-{}-{}", std::process::id(), label.replace('/', "_")));
+    let _ = std::fs::remove_file(&tmp);
+    match (bytes, local_path) {
+        (Some(b), _) => {
+            std::fs::write(&tmp, b).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        }
+        (None, Some(src)) => {
+            std::fs::copy(&src, &tmp).map_err(|e| format!("copy {}: {e}", src.display()))?;
+        }
+        (None, None) => unreachable!(),
+    }
+
+    if !want_cas {
+        // No trusted checksum: keep the staged copy but skip CAS insertion.
+        return Ok((tmp, String::new()));
+    }
+
+    match store.insert_archive(sha, &tmp) {
+        Ok(p) => Ok((p, sha.to_string())),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!(
+                "{label}: archive failed checksum verification: {e}"
+            ))
+        }
+    }
+}
+
+// ===========================================================================
+// Commands
+// ===========================================================================
+
+fn cmd_init(args: &Args, ui: &Ui) -> Result<(), String> {
+    let path = manifest_path(args);
+    if path.exists() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    let name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "project".to_string());
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+
+    let template = format!(
+        "[package]\nname = \"{safe}\"\nversion = \"0.1.0\"\ndescription = \"\"\nlicense = \"MIT\"\n\n[dependencies]\n\n# registry = \"http://localhost:8000\"\n# index = \"~/.cache/skid/index.skididx\"\n\n[features]\n"
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, template).map_err(|e| format!("write {}: {e}", path.display()))?;
+    ui.success(&format!("created {}", path.display()));
+    ui.info("edit [dependencies] then run `skid install`");
+    Ok(())
+}
+
+/// Shared install core: solve -> lock -> fetch -> materialize.
+fn install_pipeline(args: &Args, ui: &Ui, relock: bool) -> Result<(), String> {
+    let (manifest_file, m) = load_manifest(args)?;
+    let store = store_root(args)?;
+    let idx_path = index_path(args, &m, &store);
+
+    ui.step(&format!("reading index {}", idx_path.display()));
+    let index = open_index(&idx_path)?;
+
+    let opts = solve_options(args);
+
+    let lock_file = lock_path(args);
+    let lock = if relock || !lock_file.is_file() {
+        ui.step("resolving dependencies");
+        let solve_start = std::time::Instant::now();
+        let res = solver::solve(&index, &m, &opts).map_err(report_solve_error)?;
+        ui.debug(&format!(
+            "solved {} package(s) in {} ms ({} decisions, {} backtracks, {} conflicts, {} nogoods, {} candidates inspected, {} replays)",
+            res.packages.len(),
+            solve_start.elapsed().as_micros() as f64 / 1000.0,
+            res.stats.decisions,
+            res.stats.backtracks,
+            res.stats.conflicts,
+            res.stats.nogoods,
+            res.stats.candidates_inspected,
+            res.stats.replays,
+        ));
+        let lock = Lockfile::from_resolution(&index, &m.name, &m.version, &res);
+        if args.frozen && lock_file.is_file() {
+            let old = Lockfile::read(&lock_file).map_err(|e| format!("{}: {e}", lock_file.display()))?;
+            let diff = old.diff(&res);
+            if !diff.is_empty() {
+                return Err(format!(
+                    "--frozen: pkg.lock is out of date:\n  {}",
+                    diff.join("\n  ")
+                ));
+            }
+        }
+        if !args.frozen && !args.dry_run {
+            lock.write(&manifest_file.with_file_name("pkg.lock"))
+                .map_err(|e| format!("write lockfile: {e}"))?;
+            ui.success(&format!("wrote {}", lock_file.display()));
+        }
+        lock
+    } else {
+        ui.step("using existing pkg.lock");
+        let lock = Lockfile::read(&lock_file)
+            .map_err(|e| format!("{}: {e}", lock_file.display()))?;
+        if args.locked || args.frozen {
+            // Verify the lock still matches the manifest's requirements.
+            let res = solver::solve(&index, &m, &opts).map_err(report_solve_error)?;
+            let diff = lock.diff(&res);
+            if !diff.is_empty() {
+                return Err(format!(
+                    "--locked: pkg.lock disagrees with the manifest:\n  {}",
+                    diff.join("\n  ")
+                ));
+            }
+        }
+        lock
+    };
+
+    if args.dry_run {
+        ui.heading("dry run — would install:");
+        for p in &lock.packages {
+            ui.line(&format!("  {}@{}", p.name, p.version));
+        }
+        return Ok(());
+    }
+
+    let env = env_dir(args);
+    if lock.packages.is_empty() && !env.exists() {
+        ui.success("nothing to install (no dependencies)");
+        return Ok(());
+    }
+
+    // --- fetch ---------------------------------------------------------
+    ui.step(&format!("fetching {} package(s)", lock.packages.len()));
+    let mut plan: Vec<PlanEntry> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut archive_hashes: BTreeSet<String> = BTreeSet::new();
+    let total = lock.packages.len();
+    for (i, p) in lock.packages.iter().enumerate() {
+        if !seen.insert((p.name.clone(), p.version.clone())) {
+            continue;
+        }
+        if !ui.quiet {
+            ui.progress(i, total, &format!("{}@{}", p.name, p.version));
+        }
+        let label = format!("{}@{}", p.name, p.version);
+        let (path, sha) = ensure_archive(ui, &store, args.offline, &p.url, &p.sha256, &label)?;
+        if is_sha256(&sha) {
+            archive_hashes.insert(sha.clone());
+        }
+        let sha = if sha.is_empty() {
+            // Untrusted entry: compute the real digest for CAS dedup.
+            crate::codec::sha256_file(&path)
+                .map(|d| crate::codec::hex(&d))
+                .map_err(|e| format!("{label}: {e}"))?
+        } else {
+            sha
+        };
+        plan.extend(
+            linker::plan_package(&store, &path, &p.name, &p.version, &sha)
+                .map_err(|e| format!("unpack {label}: {e}"))?,
+        );
+    }
+    if !ui.quiet {
+        ui.progress_done();
+    }
+
+    // --- materialize ---------------------------------------------------
+    ui.step(&format!(
+        "materializing {} file(s) into {}",
+        plan.len(),
+        env.display()
+    ));
+    let meta = format!(
+        "root = \"{}\"\nroot_version = \"{}\"\nlock = \"{}\"\n",
+        m.name,
+        m.version,
+        lock_file.display()
+    );
+    let report = linker::materialize(&store, &env, &plan, &meta)
+        .map_err(|e| format!("materialize {}: {e}", env.display()))?;
+
+    let mut hashes: BTreeSet<String> = plan.iter().map(|e| e.hash.clone()).collect();
+    // Archives stay alive as long as an environment needs them, otherwise
+    // `gc` would evict them and break the next `--offline` sync.
+    hashes.extend(archive_hashes);
+    store
+        .register_env(&env, &hashes)
+        .map_err(|e| format!("register env: {e}"))?;
+
+    let bytes: u64 = plan.iter().map(|e| e.size).sum();
+    ui.success(&format!(
+        "installed {} package(s), {} file(s), {} in {}ms",
+        lock.packages.len(),
+        report.files,
+        ui::human_bytes(bytes),
+        ui.elapsed().as_millis()
+    ));
+    ui.info(&format!("environment: {}", env.display()));
+    ui.info(&format!(
+        "binaries: {}",
+        env.join("bin").display()
+    ));
+    let _ = manifest_file;
+    Ok(())
+}
+
+fn cmd_install(args: &Args, ui: &Ui) -> Result<(), String> {
+    install_pipeline(args, ui, false)
+}
+
+fn cmd_update(args: &Args, ui: &Ui) -> Result<(), String> {
+    let lock = lock_path(args);
+    if lock.is_file() && !args.dry_run {
+        std::fs::remove_file(&lock).map_err(|e| format!("remove {}: {e}", lock.display()))?;
+    }
+    install_pipeline(args, ui, true)
+}
+
+fn cmd_sync(args: &Args, ui: &Ui) -> Result<(), String> {
+    let lock = lock_path(args);
+    if !lock.is_file() {
+        return Err(format!(
+            "no pkg.lock at {} — run `skid install` first",
+            lock.display()
+        ));
+    }
+    // `sync` means: never re-resolve, install exactly what is locked.
+    let mut a = args.clone();
+    a.locked = true;
+    install_pipeline(&a, ui, false)
+}
+
+/// Remove a dependency line from the manifest (line-oriented TOML edit).
+fn remove_dep_from_text(text: &str, name: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut table = String::new();
+    let mut removed = 0usize;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            table = trimmed[1..trimmed.len() - 1].trim().to_string();
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let in_deps = table == "dependencies"
+            || table == "dev-dependencies"
+            || table == "build-dependencies"
+            || table.starts_with("dependencies.")
+            || table.starts_with("dev-dependencies.")
+            || table.starts_with("build-dependencies.");
+        if in_deps && !trimmed.starts_with('#') {
+            let key = trimmed
+                .split_once('=')
+                .map(|(k, _)| k.trim().trim_matches('"').to_string());
+            let dotted = trimmed.split_once('=').map(|(k, _)| {
+                k.trim()
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_string()
+            });
+            if key.as_deref() == Some(name) || dotted.as_deref() == Some(name) {
+                removed += 1;
+                continue; // drop the line
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if removed == 0 {
+        return Err(format!("dependency '{name}' not found in manifest"));
+    }
+    Ok(out)
+}
+
+fn cmd_remove(args: &Args, ui: &Ui) -> Result<(), String> {
+    let name = args
+        .pos(0)
+        .first()
+        .ok_or_else(|| "usage: skid remove <package>".to_string())?;
+    let path = manifest_path(args);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let new_text = remove_dep_from_text(&text, name)?;
+
+    if args.dry_run {
+        ui.heading(&format!("would remove {name} from {}", path.display()));
+        return Ok(());
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, &new_text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename: {e}"))?;
+    ui.success(&format!("removed {name} from {}", path.display()));
+
+    // Re-resolve and reinstall without the removed package.
+    let lock = lock_path(args);
+    if lock.is_file() {
+        std::fs::remove_file(&lock).map_err(|e| format!("remove lock: {e}"))?;
+    }
+    install_pipeline(args, ui, true)
+}
+
+fn cmd_gc(args: &Args, ui: &Ui) -> Result<(), String> {
+    let store = store_root(args)?;
+    let report = store.gc(args.dry_run).map_err(|e| format!("gc: {e}"))?;
+    let verb = if args.dry_run { "would free" } else { "freed" };
+    if args.json {
+        println!(
+            "{{\"archives\":{},\"files\":{},\"bytes\":{},\"staging\":{},\"dry_run\":{}}}",
+            report.archives_freed,
+            report.files_freed,
+            report.bytes_freed,
+            report.staging_freed,
+            args.dry_run
+        );
+        return Ok(());
+    }
+    ui.success(&format!(
+        "{verb} {} archive(s), {} file(s), {} ({} stale staging entries)",
+        report.archives_freed,
+        report.files_freed,
+        ui::human_bytes(report.bytes_freed),
+        report.staging_freed
+    ));
+    let (count, bytes) = store.usage().map_err(|e| format!("usage: {e}"))?;
+    ui.info(&format!(
+        "store now holds {count} object(s), {}",
+        ui::human_bytes(bytes)
+    ));
+    Ok(())
+}
+
+fn cmd_index_build(args: &Args, ui: &Ui) -> Result<(), String> {
+    let dir = args
+        .pos(0)
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace(args).join("registry"));
+    if !dir.is_dir() {
+        return Err(format!("registry directory {} not found", dir.display()));
+    }
+
+    let base = match &args.registry {
+        Some(r) => r.clone(),
+        None => std::env::var("SKID_REGISTRY").unwrap_or_default(),
+    };
+
+    ui.step(&format!("building index from {}", dir.display()));
+    let bytes = index::build_from_registry(&dir, &base).map_err(|e| format!("index: {e}"))?;
+
+    let out = match &args.index {
+        Some(p) => p.clone(),
+        None => store_root(args)?.root().join("index.skididx"),
+    };
+    if args.dry_run {
+        ui.success(&format!(
+            "dry run: index would be {} bytes",
+            bytes.len()
+        ));
+        return Ok(());
+    }
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = out.with_extension("tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &out).map_err(|e| format!("rename: {e}"))?;
+    ui.success(&format!("wrote {} ({} bytes)", out.display(), bytes.len()));
+    Ok(())
+}
+
+fn cmd_index_verify(args: &Args, ui: &Ui) -> Result<(), String> {
+    let store = store_root(args)?;
+    let path = match &args.index {
+        Some(p) => p.clone(),
+        None => {
+            let m = if manifest_path(args).is_file() {
+                load_manifest(args)?.1
+            } else {
+                Manifest::parse("[package]\nname=\"x\"\nversion=\"0.0.0\"\n")
+                    .map_err(|e| e.to_string())?
+            };
+            index_path(args, &m, &store)
+        }
+    };
+    let t = std::time::Instant::now();
+    let idx = open_index(&path)?;
+    let open_ms = t.elapsed().as_micros() as f64 / 1000.0;
+    let t2 = std::time::Instant::now();
+    idx.validate_full()
+        .map_err(|e| format!("{}: invalid index: {e}", path.display()))?;
+    let verify_ms = t2.elapsed().as_micros() as f64 / 1000.0;
+    ui.debug(&format!(
+        "mmap+parse {open_ms:.2} ms, structural verify {verify_ms:.2} ms"
+    ));
+    let hdr = idx.header();
+    if args.json {
+        println!(
+            "{{\"packages\":{},\"candidates\":{},\"deps\":{},\"ok\":true}}",
+            hdr.pkg_count, hdr.cand_count, hdr.dep_count
+        );
+    } else {
+        ui.success(&format!(
+            "{}: {} packages, {} candidates, {} dependency edges — OK",
+            path.display(),
+            hdr.pkg_count,
+            hdr.cand_count,
+            hdr.dep_count
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_pack(args: &Args, ui: &Ui) -> Result<(), String> {
+    let dir = args
+        .pos(0)
+        .first()
+        .map(PathBuf::from)
+        .ok_or_else(|| "usage: skid pack <dir> [-o out.skdp]".to_string())?;
+    if !dir.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    let out = match (&args.output, args.pos(1).first()) {
+        (Some(p), _) => p.clone(),
+        (None, Some(p)) => PathBuf::from(p),
+        (None, None) => {
+            let name = dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "pkg".to_string());
+            workspace(args).join(format!("{name}.skdp"))
+        }
+    };
+    if args.dry_run {
+        ui.success(&format!("would pack {} -> {}", dir.display(), out.display()));
+        return Ok(());
+    }
+    ui.step(&format!("packing {}", dir.display()));
+    skdp::pack_skdp(&dir, &out).map_err(|e| format!("pack: {e}"))?;
+    let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    let digest = crate::codec::sha256_file(&out)
+        .map(|d| crate::codec::hex(&d))
+        .map_err(|e| format!("hash: {e}"))?;
+    ui.success(&format!(
+        "packed {} ({}, sha256 {})",
+        out.display(),
+        ui::human_bytes(size),
+        &digest[..16]
+    ));
+    Ok(())
+}
+
+fn cmd_unlock(args: &Args, ui: &Ui) -> Result<(), String> {
+    let lock = lock_path(args);
+    if !lock.is_file() {
+        ui.info(&format!("no lockfile at {}", lock.display()));
+        return Ok(());
+    }
+    if args.dry_run {
+        ui.success(&format!("would remove {}", lock.display()));
+        return Ok(());
+    }
+    std::fs::remove_file(&lock).map_err(|e| format!("remove {}: {e}", lock.display()))?;
+    ui.success(&format!("removed {}", lock.display()));
+    ui.info("next `skid install` will re-resolve");
+    Ok(())
+}
+
+fn cmd_doctor(args: &Args, ui: &Ui) -> Result<(), String> {
+    let mut problems = 0usize;
+    let mut rows: Vec<(String, String)> = Vec::new();
+
+    let ok = |v: bool| if v { "ok" } else { "PROBLEM" };
+    let check = |label: &str, res: Result<String, String>, rows: &mut Vec<(String, String)>, problems: &mut usize| {
+        match res {
+            Ok(v) => rows.push((label.to_string(), v)),
+            Err(e) => {
+                rows.push((label.to_string(), format!("{} — {e}", ok(false))));
+                *problems += 1;
+            }
+        }
+    };
+
+    // store
+    let store_res = store_root(args).map(|s| {
+        let (c, b) = s.usage().unwrap_or((0, 0));
+        format!("{} ({} object(s), {})", s.root().display(), c, ui::human_bytes(b))
+    });
+    check("store", store_res, &mut rows, &mut problems);
+
+    // index
+    let idx_res = (|| -> Result<String, String> {
+        let store = store_root(args)?;
+        let m = if manifest_path(args).is_file() {
+            load_manifest(args)?.1
+        } else {
+            Manifest::parse("[package]\nname=\"x\"\nversion=\"0.0.0\"\n")
+                .map_err(|e| e.to_string())?
+        };
+        let p = index_path(args, &m, &store);
+        let idx = open_index(&p)?;
+        idx.validate_full().map_err(|e| e.to_string())?;
+        let hdr = idx.header();
+        Ok(format!(
+            "{} — {} packages, {} candidates",
+            p.display(),
+            hdr.pkg_count,
+            hdr.cand_count
+        ))
+    })();
+    check("index", idx_res, &mut rows, &mut problems);
+
+    // manifest / lockfile
+    if manifest_path(args).is_file() {
+        match load_manifest(args) {
+            Ok((p, m)) => {
+                let lock = lock_path(args);
+                let status = if lock.is_file() {
+                    match Lockfile::read(&lock) {
+                        Ok(l) => {
+                            let store = store_root(args);
+                            match store.and_then(|s| open_index(&index_path(args, &m, &s))) {
+                                Ok(idx) => {
+                                    let res = solver::solve(&idx, &m, &solve_options(args));
+                                    match res {
+                                        Ok(r) => {
+                                            let diff = l.diff(&r);
+                                            if diff.is_empty() {
+                                                format!("{} — up to date ({} packages)", lock.display(), l.packages.len())
+                                            } else {
+                                                format!(
+                                                    "{} — STALE: {}",
+                                                    lock.display(),
+                                                    diff.join("; ")
+                                                )
+                                            }
+                                        }
+                                        Err(e) => format!("solve failed: {e}"),
+                                    }
+                                }
+                                Err(e) => format!("index unavailable: {e}"),
+                            }
+                        }
+                        Err(e) => format!("unreadable: {e}"),
+                    }
+                } else {
+                    "no pkg.lock yet".to_string()
+                };
+                rows.push((
+                    format!("manifest {}", p.display()),
+                    format!("{} {}", m.name, m.version),
+                ));
+                rows.push(("lockfile".to_string(), status));
+            }
+            Err(e) => {
+                rows.push(("manifest".to_string(), format!("PROBLEM — {e}")));
+                problems += 1;
+            }
+        }
+    } else {
+        rows.push((
+            "manifest".to_string(),
+            format!("missing at {} (run `skid init`)", manifest_path(args).display()),
+        ));
+        problems += 1;
+    }
+
+    // environment
+    let env = env_dir(args);
+    if env.is_dir() {
+        let n = std::fs::read_dir(&env)
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        rows.push((
+            "environment".to_string(),
+            format!("{} — {} entries", env.display(), n),
+        ));
+    } else {
+        rows.push((
+            "environment".to_string(),
+            format!("not materialized ({})", env.display()),
+        ));
+    }
+
+    // filesystem capabilities
+    let probe_dir = store_root(args).map(|s| s.root().to_path_buf()).unwrap_or(env.clone());
+    let reflink = crate::sys::reflink_probe(&probe_dir);
+    rows.push((
+        "reflink".to_string(),
+        if reflink {
+            "supported (zero-copy CoW materialization)".to_string()
+        } else {
+            "unsupported — will hardlink, then copy".to_string()
+        },
+    ));
+    rows.push((
+        "terminal".to_string(),
+        format!(
+            "{} columns, colour {}",
+            crate::sys::term_width(),
+            if ui.color { "on" } else { "off" }
+        ),
+    ));
+
+    if args.json {
+        println!("{{");
+        for (i, (k, v)) in rows.iter().enumerate() {
+            println!(
+                "  \"{}\": \"{}\"{}",
+                json_escape(k),
+                json_escape(v),
+                if i + 1 == rows.len() { "" } else { "," }
+            );
+        }
+        println!("}}");
+    } else {
+        ui.heading("skid doctor");
+        for line in ui::table(&rows) {
+            ui.line(&line);
+        }
+    }
+
+    if problems == 0 {
+        if !args.json {
+            ui.success("no problems found");
+        }
+        Ok(())
+    } else {
+        Err(format!("{problems} problem(s) found"))
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// Read-only views: tree / why / list
+// ===========================================================================
+
+/// Load (or reuse) the lockfile as a name -> package map plus edges.
+fn load_graph(
+    args: &Args,
+    ui: &Ui,
+) -> Result<(Manifest, Lockfile, HashMap<String, Vec<String>>), String> {
+    let (_, m) = load_manifest(args)?;
+    let lock_file = lock_path(args);
+    let lock = if lock_file.is_file() {
+        Lockfile::read(&lock_file).map_err(|e| format!("{}: {e}", lock_file.display()))?
+    } else {
+        // No lockfile: resolve on the fly (read-only, nothing written).
+        let store = store_root(args)?;
+        let t = std::time::Instant::now();
+        let idx = open_index(&index_path(args, &m, &store))?;
+        ui.debug(&format!("index opened in {:.2} ms", t.elapsed().as_micros() as f64 / 1000.0));
+        let t = std::time::Instant::now();
+        let res = solver::solve(&idx, &m, &solve_options(args)).map_err(report_solve_error)?;
+        ui.debug(&format!(
+            "solved {} package(s) in {:.2} ms ({} decisions, {} backtracks, {} conflicts)",
+            res.packages.len(),
+            t.elapsed().as_micros() as f64 / 1000.0,
+            res.stats.decisions,
+            res.stats.backtracks,
+            res.stats.conflicts,
+        ));
+        Lockfile::from_resolution(&idx, &m.name, &m.version, &res)
+    };
+    let edges: HashMap<String, Vec<String>> = lock
+        .packages
+        .iter()
+        .map(|p| {
+            let deps: Vec<String> = p
+                .deps
+                .iter()
+                .map(|d| d.split('@').next().unwrap_or(d).to_string())
+                .collect();
+            (p.name.clone(), deps)
+        })
+        .collect();
+    Ok((m, lock, edges))
+}
+
+fn cmd_tree(args: &Args, ui: &Ui) -> Result<(), String> {
+    let (m, lock, edges) = load_graph(args, ui)?;
+    let by_name: BTreeMap<&str, &crate::lockfile::LockedPkg> =
+        lock.packages.iter().map(|p| (p.name.as_str(), p)).collect();
+
+    // Roots = direct manifest dependencies that survived resolution.
+    let mut roots: Vec<String> = m
+        .deps
+        .iter()
+        .filter(|d| by_name.contains_key(d.name.as_str()))
+        .map(|d| d.name.clone())
+        .collect();
+    roots.sort();
+    roots.dedup();
+
+    ui.heading(&format!("{} ({} packages)", m.name, lock.packages.len()));
+
+    fn walk(
+        name: &str,
+        prefix: &str,
+        last: bool,
+        edges: &HashMap<String, Vec<String>>,
+        by_name: &BTreeMap<&str, &crate::lockfile::LockedPkg>,
+        seen: &mut Vec<String>,
+        ui: &Ui,
+        depth: usize,
+    ) {
+        let connector = if depth == 0 { "" } else { if last { "└─ " } else { "├─ " } };
+        let ver = by_name
+            .get(name)
+            .map(|p| p.version.as_str())
+            .unwrap_or("?");
+        let label = if depth == 0 {
+            format!("{name} {ver}")
+        } else {
+            format!("{prefix}{connector}{name} {ver}")
+        };
+        ui.line(&label);
+
+        if seen.contains(&name.to_string()) {
+            if depth > 0 {
+                let p = if last { "   " } else { "│  " };
+                ui.line(&format!("{}   (already shown)", format!("{prefix}{p}")));
+            }
+            return;
+        }
+        seen.push(name.to_string());
+
+        let empty: Vec<String> = Vec::new();
+        let children = edges.get(name).unwrap_or(&empty);
+        let child_prefix = if depth == 0 {
+            String::new()
+        } else {
+            format!("{prefix}{}", if last { "   " } else { "│  " })
+        };
+        for (i, c) in children.iter().enumerate() {
+            walk(
+                c,
+                &child_prefix,
+                i + 1 == children.len(),
+                edges,
+                by_name,
+                seen,
+                ui,
+                depth + 1,
+            );
+        }
+    }
+
+    let mut seen = Vec::new();
+    for (i, r) in roots.iter().enumerate() {
+        walk(r, "", i + 1 == roots.len(), &edges, &by_name, &mut seen, ui, 0);
+    }
+    if roots.is_empty() {
+        ui.line("(no dependencies)");
+    }
+    Ok(())
+}
+
+fn cmd_why(args: &Args, ui: &Ui) -> Result<(), String> {
+    let target = args
+        .pos(0)
+        .first()
+        .ok_or_else(|| "usage: skid why <package>".to_string())?;
+    let (m, lock, edges) = load_graph(args, ui)?;
+
+    // BFS from the root's direct dependencies to `target`.
+    let mut roots: Vec<String> = m.deps.iter().map(|d| d.name.clone()).collect();
+    roots.sort();
+    roots.dedup();
+
+    let mut parents: HashMap<String, String> = HashMap::new();
+    let mut q: VecDeque<String> = VecDeque::new();
+    for r in &roots {
+        if !parents.contains_key(r) {
+            parents.insert(r.clone(), String::new());
+            q.push_back(r.clone());
+        }
+    }
+    let mut found = false;
+    while let Some(cur) = q.pop_front() {
+        if &cur == target {
+            found = true;
+            break;
+        }
+        if let Some(children) = edges.get(&cur) {
+            for c in children {
+                if !parents.contains_key(c) {
+                    parents.insert(c.clone(), cur.clone());
+                    q.push_back(c.clone());
+                }
+            }
+        }
+    }
+
+    if !found && !parents.contains_key(target) {
+        return Err(format!(
+            "'{target}' is not in the resolved graph ({} package(s))",
+            lock.packages.len()
+        ));
+    }
+
+    // Walk back to the root, then print forward.
+    let mut chain = vec![target.clone()];
+    let mut cur = target.clone();
+    while let Some(p) = parents.get(&cur) {
+        if p.is_empty() {
+            break;
+        }
+        chain.push(p.clone());
+        cur = p.clone();
+    }
+    chain.reverse();
+
+    ui.heading(&format!("why {target}"));
+    for (i, name) in chain.iter().enumerate() {
+        let ver = lock
+            .packages
+            .iter()
+            .find(|p| &p.name == name)
+            .map(|p| p.version.clone())
+            .unwrap_or_else(|| "?".into());
+        let who = if i == 0 {
+            "root".to_string()
+        } else {
+            format!("required by {}", chain[i - 1])
+        };
+        let indent = if i == 0 {
+            String::new()
+        } else {
+            format!("{}└─ ", "  ".repeat(i))
+        };
+        ui.line(&format!("{indent}{name} {ver}  ({who})"));
+    }
+    Ok(())
+}
+
+fn cmd_list(args: &Args, ui: &Ui) -> Result<(), String> {
+    let env = env_dir(args);
+    if !env.is_dir() {
+        return Err(format!(
+            "environment {} does not exist — run `skid install`",
+            env.display()
+        ));
+    }
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    for e in std::fs::read_dir(&env).map_err(|e| format!("read {}: {e}", env.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "bin" {
+            continue;
+        }
+        if e.path().is_dir() {
+            let size = dir_size(&e.path());
+            entries.push((name, size));
+        }
+    }
+    entries.sort();
+
+    if args.json {
+        println!("[");
+        for (i, (name, size)) in entries.iter().enumerate() {
+            let comma = if i + 1 == entries.len() { "" } else { "," };
+            println!(
+                "  {{\"name\": \"{}\", \"bytes\": {}}}{}",
+                json_escape(name),
+                size,
+                comma
+            );
+        }
+        println!("]");
+        return Ok(());
+    }
+
+    if entries.is_empty() {
+        ui.info("environment is empty");
+        return Ok(());
+    }
+    ui.heading(&format!("{} — {} package(s)", env.display(), entries.len()));
+    let rows: Vec<(String, String)> = entries
+        .iter()
+        .map(|(n, b)| (n.clone(), ui::human_bytes(*b)))
+        .collect();
+    for line in ui::table(&rows) {
+        ui.line(&line);
+    }
+    Ok(())
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(p),
+                    Ok(_) => total += p.metadata().map(|m| m.len()).unwrap_or(0),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    total
+}
+
+// ===========================================================================
+// demo generator
+// ===========================================================================
+
+fn cmd_demo(args: &Args, ui: &Ui) -> Result<(), String> {
+    let root = args
+        .pos(0)
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace(args).join("demo"));
+
+    if root.exists() && !args.dry_run {
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    let registry = root.join("registry");
+    std::fs::create_dir_all(&registry).map_err(|e| e.to_string())?;
+
+    // (name, version, deps, files)
+    let pkgs: Vec<(&str, &str, Vec<(&str, &str)>, Vec<(&str, &str)>)> = vec![
+        (
+            "alpha",
+            "1.0.0",
+            vec![("beta", "^1.0")],
+            vec![
+                ("pkg.toml", "[package]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n[dependencies]\nbeta = \"^1.0\"\n"),
+                ("bin/alpha", "#!/bin/sh\necho \"alpha 1.0.0\"\n"),
+                ("share/alpha.txt", "alpha says hello\n"),
+            ],
+        ),
+        (
+            "beta",
+            "1.2.0",
+            vec![("gamma", "~0.4")],
+            vec![
+                ("pkg.toml", "[package]\nname = \"beta\"\nversion = \"1.2.0\"\n\n[dependencies]\ngamma = \"~0.4\"\n"),
+                ("lib/beta.txt", "beta library body\n"),
+            ],
+        ),
+        (
+            "gamma",
+            "0.4.1",
+            vec![],
+            vec![("pkg.toml", "[package]\nname = \"gamma\"\nversion = \"0.4.1\"\n"), ("lib/gamma.txt", "gamma library body\n")],
+        ),
+    ];
+
+    let mut meta_entries: Vec<String> = Vec::new();
+    for (name, version, deps, files) in &pkgs {
+        let src = root.join("src").join(name);
+        std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+        for (rel, body) in files.iter().copied() {
+            let p = src.join(rel);
+            if let Some(par) = p.parent() {
+                std::fs::create_dir_all(par).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
+        }
+        if name == &"alpha" {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    src.join("bin/alpha"),
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+        }
+        let archive = registry.join(format!("{name}-{version}.skdp"));
+        skdp::pack_skdp(&src, &archive).map_err(|e| format!("pack {name}: {e}"))?;
+        let digest = crate::codec::sha256_file(&archive)
+            .map(|d| crate::codec::hex(&d))
+            .map_err(|e| e.to_string())?;
+        let url = archive.canonicalize().unwrap_or(archive.clone());
+
+        let dep_json: Vec<String> = deps
+            .iter()
+            .map(|(dn, dr)| format!("{{\"name\": \"{dn}\", \"req\": \"{dr}\"}}"))
+            .collect();
+        // One metadata file per package (registry layout).
+        meta_entries.push(format!(
+            "{{\n  \"name\": \"{name}\",\n  \"versions\": [ {{ \"vers\": \"{version}\", \"cksum\": \"{digest}\", \"url\": \"{}\", \"deps\": [{}] }} ]\n}}\n",
+            url.display(),
+            dep_json.join(", ")
+        ));
+        std::fs::write(registry.join(format!("{name}.json")), meta_entries.pop().unwrap())
+            .map_err(|e| format!("write {name}.json: {e}"))?;
+    }
+    let _ = meta_entries;
+
+    // Build the binary index.
+    let idx_bytes = index::build_from_registry(&registry, "")
+        .map_err(|e| format!("index build: {e}"))?;
+    let idx_path = root.join("index.skididx");
+    std::fs::write(&idx_path, &idx_bytes).map_err(|e| e.to_string())?;
+
+    // A tiny project depending on alpha.
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).map_err(|e| e.to_string())?;
+    std::fs::write(
+        project.join("pkg.toml"),
+        "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\ndescription = \"skid demo\"\n\n[dependencies]\nalpha = \"^1.0\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    if args.dry_run {
+        ui.success(&format!("would generate demo under {}", root.display()));
+        return Ok(());
+    }
+
+    ui.success(&format!(
+        "demo ready: {} package(s), index {}",
+        pkgs.len(),
+        ui::human_bytes(idx_bytes.len() as u64)
+    ));
+    ui.info(&format!("registry:  {}", registry.display()));
+    ui.info(&format!("index:    {}", idx_path.display()));
+    ui.info(&format!("project:  {}", project.display()));
+    ui.info("next:");
+    ui.line(&format!(
+        "  cd {} && skid install --index {} --store {} --env {}",
+        project.display(),
+        idx_path.display(),
+        root.join("cache").display(),
+        root.join("env").display()
+    ));
+    ui.line(&format!(
+        "  export PATH={}:$PATH   # then run `alpha`",
+        root.join("env").join("bin").display()
+    ));
+    ui.line(&format!(
+        "  cd {} && skid tree --index {} --store {}",
+        project.display(),
+        idx_path.display(),
+        root.join("cache").display()
+    ));
+    Ok(())
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(list: &[&str]) -> Result<Args, String> {
+        parse_args(list.iter().map(OsString::from))
+    }
+
+    // -- parser ----------------------------------------------------------
+
+    #[test]
+    fn parses_subcommand_and_flags() {
+        let a = parse(&["install", "--offline", "--features", "a,b", "-q"]).unwrap();
+        assert_eq!(a.cmd, Cmd::Install);
+        assert!(a.offline);
+        assert!(a.quiet);
+        assert_eq!(a.features, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn long_flag_with_equals() {
+        let a = parse(&["index", "build", "--index=/tmp/i.skididx", "--registry=http://r"])
+            .unwrap();
+        assert_eq!(a.cmd, Cmd::IndexBuild);
+        assert_eq!(a.index, Some(PathBuf::from("/tmp/i.skididx")));
+        assert_eq!(a.registry.as_deref(), Some("http://r"));
+    }
+
+    #[test]
+    fn short_flag_clusters_and_values() {
+        let a = parse(&["-qv", "install"]).unwrap();
+        assert!(a.quiet);
+        assert!(a.verbose);
+        assert_eq!(a.cmd, Cmd::Install);
+
+        let a = parse(&["install", "-m", "other.toml"]).unwrap();
+        assert_eq!(a.manifest, Some(PathBuf::from("other.toml")));
+
+        // clustered flag carrying an inline value: -C/tmp
+        let a = parse(&["-C/tmp", "install"]).unwrap();
+        assert_eq!(a.dir, Some(PathBuf::from("/tmp")));
+    }
+
+    #[test]
+    fn trailing_double_dash_makes_positionals() {
+        let a = parse(&["pack", "--", "--weird-dir-name"]).unwrap();
+        assert_eq!(a.cmd, Cmd::Pack);
+        assert_eq!(a.positional, vec!["--weird-dir-name".to_string()]);
+    }
+
+    #[test]
+    fn errors_are_precise() {
+        assert_eq!(parse(&["install", "--nope"]).unwrap_err(), "unknown flag '--nope' (try `skid --help`)");
+        assert_eq!(parse(&["frobnicate"]).unwrap_err(), "unknown command 'frobnicate' (try `skid --help`)");
+        assert_eq!(parse(&["install", "--index"]).unwrap_err(), "flag '--index' requires a value");
+        assert_eq!(parse(&["install", "--features"]).unwrap_err(), "flag '--features' requires a value");
+        assert!(parse(&["-Z"]).unwrap_err().contains("unknown flag '-Z'"));
+    }
+
+    #[test]
+    fn aliases_map_to_commands() {
+        assert_eq!(parse(&["i"]).unwrap().cmd, Cmd::Install);
+        assert_eq!(parse(&["rm", "foo"]).unwrap().cmd, Cmd::Remove);
+        assert_eq!(parse(&["ls"]).unwrap().cmd, Cmd::List);
+        assert_eq!(parse(&["up"]).unwrap().cmd, Cmd::Update);
+        assert_eq!(parse(&["help"]).unwrap().cmd, Cmd::Help);
+        assert_eq!(parse(&[]).unwrap().cmd, Cmd::Help);
+    }
+
+    #[test]
+    fn index_verify_subcommand() {
+        let mut a = parse(&["index", "verify"]).unwrap();
+        if a.cmd == Cmd::IndexBuild && a.positional.first().map(String::as_str) == Some("verify") {
+            a.cmd = Cmd::IndexVerify;
+            a.positional.remove(0);
+        }
+        assert_eq!(a.cmd, Cmd::IndexVerify);
+        assert!(a.positional.is_empty());
+    }
+
+    #[test]
+    fn default_args_are_sane() {
+        let a = parse(&["install"]).unwrap();
+        assert!(!a.offline && !a.locked && !a.frozen && !a.quiet);
+        assert!(a.manifest.is_none());
+        assert!(a.pos(0).is_empty());
+    }
+
+    // -- manifest editing -------------------------------------------------
+
+    #[test]
+    fn remove_dep_edits_manifest_text() {
+        let text = "[package]\nname = \"x\"\nversion = \"1.0.0\"\n\n[dependencies]\na = \"^1\"\nb = \"^2\"\n\n[dev-dependencies]\nc = \"*\"\n";
+        let out = remove_dep_from_text(text, "b").unwrap();
+        assert!(out.contains("a = \"^1\""));
+        assert!(!out.contains("b = \"^2\""));
+        assert!(out.contains("[dev-dependencies]"));
+        assert!(out.contains("c = \"*\""));
+
+        let out = remove_dep_from_text(text, "c").unwrap();
+        assert!(!out.contains("c = \"*\""));
+        assert!(out.contains("b = \"^2\""));
+
+        assert!(remove_dep_from_text(text, "zzz").is_err());
+    }
+
+    #[test]
+    fn remove_dep_handles_quoted_and_dotted_keys() {
+        let text = "[package]\nname=\"x\"\nversion=\"1.0.0\"\n\n[dependencies]\n\"weird name\" = \"*\"\n";
+        let out = remove_dep_from_text(text, "weird name").unwrap();
+        assert!(!out.contains("weird name"));
+
+        let text2 = "[package]\nname=\"x\"\nversion=\"1.0.0\"\n\n[dependencies]\nfoo.bar = \"*\"\n";
+        let out = remove_dep_from_text(&text2, "bar").unwrap();
+        assert!(!out.contains("foo.bar"));
+    }
+
+    #[test]
+    fn sha256_shape_check() {
+        assert!(is_sha256(&"a".repeat(64)));
+        assert!(!is_sha256(&"a".repeat(63)));
+        assert!(!is_sha256(&"z".repeat(64)));
+        assert!(!is_sha256(""));
+    }
+
+    #[test]
+    fn json_escape_handles_control_chars() {
+        assert_eq!(json_escape("a\"b\\c"), "a\\\"b\\\\c");
+        assert_eq!(json_escape("line\n"), "line\\n");
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
+        assert_eq!(json_escape("plain"), "plain");
+    }
+
+    // -- end-to-end: demo + install --------------------------------------
+
+    fn run_cli(list: &[&str]) -> Result<(), String> {
+        let args = parse(list)?;
+        let ui = Ui::new(true, false);
+        dispatch(&args, &ui)
+    }
+
+    #[test]
+    fn demo_then_install_tree_and_list() {
+        let dir = std::env::temp_dir().join(format!("skid-cli-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let root = dir.to_string_lossy().into_owned();
+        let idx = format!("{root}/index.skididx");
+        let store = format!("{root}/cache");
+        let env = format!("{root}/env");
+
+        // generate the demo
+        run_cli(&["demo", &root]).expect("demo generation");
+
+        // install from it, fully offline (archives are local files)
+        run_cli(&[
+            "install",
+            "-C",
+            &format!("{root}/project"),
+            "--index",
+            &idx,
+            "--store",
+            &store,
+            "--env",
+            &env,
+            "--offline",
+        ])
+        .expect("install");
+
+        // materialized tree
+        assert!(
+            Path::new(&format!("{env}/alpha-1.0.0/share/alpha.txt")).is_file(),
+            "alpha files present"
+        );
+        assert!(
+            Path::new(&format!("{env}/beta-1.2.0/lib/beta.txt")).is_file(),
+            "beta files present"
+        );
+        assert!(
+            Path::new(&format!("{env}/gamma-0.4.1/lib/gamma.txt")).is_file(),
+            "gamma (transitive) present"
+        );
+        assert!(Path::new(&format!("{env}/bin/alpha")).is_file(), "exe linked into env/bin");
+        assert!(Path::new(&format!("{env}/.skid-env")).is_file());
+
+        // lockfile was written and is well-formed
+        let lock_text = std::fs::read_to_string(format!("{root}/project/pkg.lock")).unwrap();
+        assert!(lock_text.contains("alpha = \"1.0.0\"") || lock_text.contains("name = \"alpha\""));
+        let lock = Lockfile::parse(&lock_text).unwrap();
+        assert_eq!(lock.packages.len(), 3);
+
+        // list sees the environment
+        run_cli(&["list", "--env", &env, "--json"]).expect("list");
+        // tree works off the lockfile
+        run_cli(&["tree", "-C", &format!("{root}/project"), "--index", &idx, "--store", &store])
+            .expect("tree");
+        // why explains a transitive dependency
+        run_cli(&[
+            "why",
+            "gamma",
+            "-C",
+            &format!("{root}/project"),
+            "--index",
+            &idx,
+            "--store",
+            &store,
+        ])
+        .expect("why gamma");
+
+        // sync must succeed without re-resolving
+        run_cli(&[
+            "sync",
+            "-C",
+            &format!("{root}/project"),
+            "--index",
+            &idx,
+            "--store",
+            &store,
+            "--env",
+            &env,
+            "--offline",
+        ])
+        .expect("sync");
+
+        // gc reports without breaking the store
+        run_cli(&["gc", "--store", &store, "--json"]).expect("gc");
+
+        // doctor runs (index + manifest are present)
+        run_cli(&[
+            "doctor",
+            "-C",
+            &format!("{root}/project"),
+            "--index",
+            &idx,
+            "--store",
+            &store,
+            "--env",
+            &env,
+        ])
+        .expect("doctor");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_fails_cleanly_without_index() {
+        let dir = std::env::temp_dir().join(format!("skid-cli-noindex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_cli(&["init", "-C", &dir.to_string_lossy()]).expect("init");
+
+        let err = run_cli(&[
+            "install",
+            "-C",
+            &dir.to_string_lossy(),
+            "--index",
+            &dir.join("missing.skididx").to_string_lossy(),
+            "--store",
+            &dir.join("cache").to_string_lossy(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("index not found"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_then_install_drops_package() {
+        let dir = std::env::temp_dir().join(format!("skid-cli-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        run_cli(&["demo", &root]).expect("demo");
+        let idx = format!("{root}/index.skididx");
+        let store = format!("{root}/cache");
+        let env = format!("{root}/env");
+        let proj = format!("{root}/project");
+
+        run_cli(&["install", "-C", &proj, "--index", &idx, "--store", &store, "--env", &env, "--offline"])
+            .expect("install");
+        assert!(Path::new(&format!("{env}/alpha-1.0.0")).is_dir());
+
+        run_cli(&["remove", "alpha", "-C", &proj, "--index", &idx, "--store", &store, "--env", &env])
+            .expect("remove");
+
+        let text = std::fs::read_to_string(format!("{proj}/pkg.toml")).unwrap();
+        assert!(!text.contains("alpha"), "dependency removed: {text}");
+        assert!(!Path::new(&format!("{env}/alpha-1.0.0")).exists(), "alpha gone from env");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frozen_detects_lockfile_drift() {
+        let dir = std::env::temp_dir().join(format!("skid-cli-frozen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().into_owned();
+        run_cli(&["demo", &root]).expect("demo");
+        let idx = format!("{root}/index.skididx");
+        let store = format!("{root}/cache");
+        let proj = format!("{root}/project");
+
+        run_cli(&["install", "-C", &proj, "--index", &idx, "--store", &store, "--offline"])
+            .expect("install");
+
+        // Drift: drop a package from the lockfile (as if it were edited or
+        // produced by an older resolver). `--locked` must refuse.
+        let lock_file = format!("{proj}/pkg.lock");
+        let mut lock = Lockfile::read(Path::new(&lock_file)).unwrap();
+        lock.packages.retain(|p| p.name != "gamma");
+        lock.write(Path::new(&lock_file)).unwrap();
+
+        let err = run_cli(&["install", "-C", &proj, "--index", &idx, "--store", &store, "--locked", "--offline"])
+            .unwrap_err();
+        assert!(err.contains("--locked"), "err: {err}");
+
+        // A frozen run must also refuse to silently rewrite the lockfile.
+        let err = run_cli(&["install", "-C", &proj, "--index", &idx, "--store", &store, "--frozen", "--offline"])
+            .unwrap_err();
+        assert!(err.contains("--frozen") || err.contains("--locked"), "err: {err}");
+        assert!(
+            Lockfile::read(Path::new(&lock_file)).unwrap().packages.len() == 2,
+            "lockfile left untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
