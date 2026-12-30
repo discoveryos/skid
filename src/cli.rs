@@ -1005,6 +1005,28 @@ fn target_layout(args: &Args) -> (PathBuf, PathBuf) {
 }
 
 /// Every file under `dir` as `(path, size)`, sorted for stable progress.
+/// Expand `{dep:NAME}` to the installed directory of package `NAME` under
+/// `prefix` — how a build recipe reaches its dependencies' headers and
+/// libraries: `CPPFLAGS=-I{dep:ncurses}/include`.
+fn expand_dep_dirs(step: &str, prefix: &Path) -> Result<String, String> {
+    let mut out = step.to_string();
+    while let Some(i) = out.find("{dep:") {
+        let rest = &out[i + 5..];
+        let Some(j) = rest.find('}') else {
+            return Err(format!("unclosed `{{dep:` in {step:?}"));
+        };
+        let name = &rest[..j];
+        let dir = installed_dirs(prefix, name)
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                format!("{{dep:{name}}}: package '{name}' is not installed under {}", prefix.display())
+            })?;
+        out.replace_range(i..i + 5 + j + 1, &dir.display().to_string());
+    }
+    Ok(out)
+}
+
 /// Installed trees for `name` under `prefix`: `<name>` or `<name>-<version>`.
 fn installed_dirs(prefix: &Path, name: &str) -> Vec<PathBuf> {
     let key = format!("{name}-");
@@ -1240,7 +1262,8 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         let steps: Vec<String> = raw
             .iter()
             .map(|s| e.skoml.expand(s, arch, libc, &dir_str))
-            .collect();
+            .map(|s| expand_dep_dirs(&s, &prefix))
+            .collect::<Result<_, _>>()?;
         ui.step(&format!(
             "building {} {} ({} step(s))",
             p.name,
@@ -3038,6 +3061,35 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- dep placeholders ------------------------------------------------
+
+    #[test]
+    fn dep_placeholders_resolve_to_installed_dirs() {
+        let d = std::env::temp_dir().join(format!("skid-dep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("ncurses-6.5.0")).unwrap();
+
+        let got = expand_dep_dirs(
+            "CFLAGS=-I{dep:ncurses}/include LDFLAGS='-L{dep:ncurses}/lib'",
+            &d,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            format!(
+                "CFLAGS=-I{}/ncurses-6.5.0/include LDFLAGS='-L{}/ncurses-6.5.0/lib'",
+                d.display(),
+                d.display()
+            )
+        );
+        // plain steps pass through untouched
+        assert_eq!(expand_dep_dirs("make -j4", &d).unwrap(), "make -j4");
+        // an unresolvable dependency is a clear error, not a literal path
+        let err = expand_dep_dirs("{dep:nope}", &d).unwrap_err();
+        assert!(err.contains("nope"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     // -- upgrade ----------------------------------------------------------
