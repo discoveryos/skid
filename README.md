@@ -36,6 +36,22 @@ prebuilt from GitHub Releases and puts it on `PATH` — into `$SKID_PREFIX/bin`
 falling back to `~/.local/bin` if sudo is unavailable. When no prebuilt
 matches your architecture it clones the repo and builds with `cargo`.
 
+| Asset | Size | |
+| --- | --- | --- |
+| `skid-v0.1.0-x86_64-linux.tar.gz` | 472 KiB | x86_64, static `musl` |
+| `skid-v0.1.0-aarch64-linux.tar.gz` | 457 KiB | aarch64, static `musl` |
+
+Both prebuilts are **static `musl` PIE binaries**, so one archive per
+architecture runs on any Linux distribution — no `libc` version coupling and
+no dynamic loader required. Any other architecture falls back to building
+from source, and the cross build needs no cross toolchain because `rust-lld`
+links it:
+
+```console
+$ rustup target add x86_64-unknown-linux-musl
+$ RUSTFLAGS="-C linker=rust-lld" cargo build --release --target x86_64-unknown-linux-musl
+```
+
 | Variable | Effect |
 | --- | --- |
 | `SKID_VERSION` | which release to install (default `0.1.0`) |
@@ -364,13 +380,23 @@ work at all.
 ```console
 $ cargo build --release
 $ cargo test          # 100+ tests: unit tests per module + tests/cli.rs
+$ ./release.sh        # both static prebuilts: skid-v0.1.0-{x86_64,aarch64}-linux.tar.gz
 ```
 
 Release profile: `opt-level = "z"`, `lto`, `codegen-units = 1`,
-`panic = "abort"`, `strip`. On this platform a stripped binary is ~645 KiB,
-of which ~333 KiB is the `std` hello-world baseline for the same profile —
-skid's own code (index, solver, codecs, HTTP client, TOML/JSON/.skoml
-parsers, CLI) costs ~310 KiB.
+`panic = "abort"`, `strip`. Stripped sizes on this platform:
+
+| Build | Size |
+| --- | --- |
+| `aarch64-unknown-linux-gnu` (dynamic, `cargo build --release`) | 773 KiB |
+| `aarch64-unknown-linux-musl` (static, shipped prebuilt) | 814 KiB |
+| `x86_64-unknown-linux-musl` (static, shipped prebuilt) | 944 KiB |
+| `std` hello-world baseline, same profile | 325 KiB |
+
+The `std` baseline is roughly a third of a dynamic build, so skid's own code
+— index, solver, codecs, HTTP client, TOML/JSON/.skoml parsers, CLI — costs
+about 450 KiB. The static builds are larger because they bundle `musl`'s
+`libc.a`, which is the price of running on any distribution without a loader.
 
 `tests/cli.rs` drives the *built executable*: `demo`, `install`, `tree`,
 `why`, `list`, `doctor`, `gc`, `sync`, `remove`, `pack`, asserting on exit

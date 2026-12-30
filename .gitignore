@@ -1,5 +1,7 @@
 /target
 /demo-out
+/dist
+/skid-v*.tar.gz
 *.skdp.tmp
 .staging-*
 .trash-*
