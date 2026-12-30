@@ -34,10 +34,20 @@ case "$(uname -m)" in
     *) ARCH="$(uname -m)" ;;
 esac
 
+# Reinstall when forced, and always upgrade a version that is not the one
+# this script ships. (`SKID_FORCE=1 curl … | sh` sets the variable for curl
+# only — the shell reading this script never sees it — so being older must
+# be enough on its own.)
 if [ "${SKID_FORCE:-}" != "1" ] && command -v skid >/dev/null 2>&1; then
-    say "skid is already installed: $(skid --version 2>/dev/null || echo '?')"
-    say "set SKID_FORCE=1 to reinstall, or SKID_BUILD=1 to rebuild"
-    exit 0
+    CUR="$(skid --version 2>/dev/null || true)"
+    CUR="${CUR#skid }"
+    CUR="$(printf '%s' "$CUR" | head -n 1)"
+    if [ "$CUR" = "$VERSION" ]; then
+        say "skid $VERSION is already installed: $(command -v skid)"
+        say "set SKID_FORCE=1 to reinstall anyway, or SKID_BUILD=1 to rebuild"
+        exit 0
+    fi
+    say "→ upgrading skid ${CUR:-unknown} → $VERSION"
 fi
 
 command -v tar >/dev/null 2>&1 || die "tar is required"
