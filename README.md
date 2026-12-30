@@ -38,8 +38,8 @@ matches your architecture it clones the repo and builds with `cargo`.
 
 | Asset | Size | |
 | --- | --- | --- |
-| `skid-v0.1.0-x86_64-linux.tar.gz` | 472 KiB | x86_64, static `musl` |
-| `skid-v0.1.0-aarch64-linux.tar.gz` | 457 KiB | aarch64, static `musl` |
+| `skid-v0.1.1-x86_64-linux.tar.gz` | see `./release.sh` | x86_64, static `musl` |
+| `skid-v0.1.1-aarch64-linux.tar.gz` | see `./release.sh` | aarch64, static `musl` |
 
 Both prebuilts are **static `musl` PIE binaries**, so one archive per
 architecture runs on any Linux distribution — no `libc` version coupling and
@@ -188,11 +188,13 @@ Environment: `$SKID_CACHE` (store root), `$SKID_INDEX`, `$SKID_ENV`,
 | `.skdp` | skid's native format: 64-byte header, central file table, per-entry deflate, embedded `pkg.toml`, FNV-1a64 checksum |
 | `.tar` | POSIX ustar — read and written |
 | `.tar.gz` | ustar inside gzip — read and written |
+| `.tar.bz2` | ustar inside bzip2 — read and written (Huffman + MTF + BWT inverse, CRCs checked) |
 
-All three share one extractor with parallel fan-out across CPU cores and
-`safe_join` path-traversal protection (no `..`, no absolute paths).
-`.tar.xz` is **not** supported: it would need an LZMA2 range coder written
-from scratch, and gzip already covers the compression need.
+All four share one extractor with parallel fan-out across CPU cores and
+`safe_join` path-traversal protection (no `..`, no absolute paths). The
+format is sniffed from **magic bytes**, never the file name.
+`.tar.xz` and `.zip` are **not** supported: xz would need an LZMA2 range
+coder written from scratch, and gzip already covers the compression need.
 
 Packing is deterministic — lexicographic sort, fixed field order — so the
 same directory always produces byte-identical archives.
@@ -300,10 +302,11 @@ install leaves the previous state fully intact.
 epoll is unavailable), `connect` + `EINPROGRESS` driven by an explicit
 deadline, a keep-alive connection pool, chunked transfer decoding, gzip
 content decoding, redirects, and an on-disk response cache for offline
-replays. `https://` is rejected with a clear message rather than silently
-downgraded — TLS is out of scope for this build, so manifests are fetched
-with `git` (which handles TLS itself) and prebuilt URLs must be `http://` or
-local paths.
+replays. The client itself speaks **plain `http://` only**: writing TLS from
+scratch would be a security liability in a package manager. `https://`
+artifacts are downloaded by shelling out to `curl`/`wget` (the same way the
+manifests index leans on `git`), and if neither is on `PATH` skid says so
+instead of pretending. Local paths always work.
 
 ### CLI
 
@@ -380,7 +383,7 @@ work at all.
 ```console
 $ cargo build --release
 $ cargo test          # 100+ tests: unit tests per module + tests/cli.rs
-$ ./release.sh        # both static prebuilts: skid-v0.1.0-{x86_64,aarch64}-linux.tar.gz
+$ ./release.sh        # both static prebuilts: skid-v0.1.1-{x86_64,aarch64}-linux.tar.gz
 ```
 
 Release profile: `opt-level = "z"`, `lto`, `codegen-units = 1`,
@@ -409,9 +412,10 @@ gzip bodies, redirects, the response cache and event-loop timeouts.
 
 ## Limitations
 
-* **No TLS in the HTTP client** — `https://` artifact URLs are rejected, not
-  downgraded. The manifests repo is fetched with `git`, which does its own
-  TLS. `http://` and local file paths work.
+* **No TLS in the HTTP client** — it speaks `http://` only. `https://`
+  artifact URLs are delegated to `curl`/`wget`, and the manifests repo is
+  fetched with `git`; skid bundles neither, and never downgrades to plain
+  HTTP on its own.
 * **IPv4 only** (`gethostbyname`); no IPv6.
 * **Source builds need the toolchain present** — `build.skoml` declares
   `requires gcc` etc., and skid checks `PATH` before starting; it does not
@@ -441,6 +445,9 @@ src/
   store.rs     content-addressed store + gc + reference tracking
   linker.rs    plan → stage → link → atomic commit
   skdp.rs      native archive creator/reader/parallel extractor
+  tar.rs       ustar/GNU/pax tar reader + deterministic writer
+  bzip2.rs     bzip2 decoder (Huffman, MTF, BWT inverse, CRC-32)
+  archive.rs   magic-byte sniffing: .skdp / .tar / .tar.gz / .tar.bz2
   net.rs       epoll event loop, connection pool, HTTP/1.1 client
 tests/cli.rs   end-to-end executable tests
 demo/          walkthrough script for the generated demo

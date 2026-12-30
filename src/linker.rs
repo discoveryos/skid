@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::skdp::Skdp;
+use crate::archive::Archive;
 use crate::store::Store;
 use crate::sys::{reflink_or_hardlink, LinkMethod};
 
@@ -50,6 +50,10 @@ pub struct MaterializeReport {
 
 /// Build the materialization plan for one package: stream entries out of
 /// the archive, hash them, and populate the file CAS (idempotent).
+///
+/// Accepts any container skid understands (`.skdp`, `.tar`, `.tar.gz`,
+/// `.tar.bz2`), resolves relative symlinks to files inside the same archive
+/// and picks the executables that belong on `PATH`.
 pub fn plan_package(
     store: &Store,
     archive_path: &Path,
@@ -57,37 +61,227 @@ pub fn plan_package(
     pkg_version: &str,
     archive_sha: &str,
 ) -> io::Result<Vec<PlanEntry>> {
-    let skdp = Skdp::open(archive_path)?;
+    let arch = Archive::open(archive_path)?;
+    let items = arch.items()?;
     let prefix = format!("{pkg_name}-{pkg_version}");
-    let mut out = Vec::with_capacity(skdp.entries.len());
 
-    for e in &skdp.entries {
-        let rel = skdp.entry_path(e)?.to_string();
-        let data = skdp.read_entry(e)?;
+    // --- regular files ---------------------------------------------------
+    let mut out: Vec<PlanEntry> = Vec::with_capacity(items.len());
+    let mut by_path: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for it in items.iter().filter(|i| i.link.is_none()) {
+        let data = arch.read(it)?;
         let digest = crate::codec::sha256_hex(&data);
-        store.insert_file_bytes(&digest, &data, e.mode)?;
-
-        let exe_name = if e.mode & 0o111 != 0 && !rel.contains('/') {
-            Some(rel.clone())
-        } else if e.mode & 0o111 != 0 && (rel.starts_with("bin/") || rel.starts_with("sbin/")) {
-            Some(rel.rsplit('/').next().unwrap_or(&rel).to_string())
-        } else {
-            None
-        };
-
+        store.insert_file_bytes(&digest, &data, it.mode)?;
+        by_path.insert(it.path.clone(), out.len());
         out.push(PlanEntry {
-            env_rel: format!("{prefix}/{rel}"),
-            mode: e.mode,
+            // prefix is applied once the redundant archive top level is known
+            env_rel: it.path.clone(),
+            mode: it.mode,
             hash: digest,
-            size: e.unpacked_size,
-            exe_name,
+            size: it.size,
+            exe_name: None,
         });
     }
 
-    let mut plan = Vec::new();
-    plan.extend(out);
+    // --- links: materialize the target's content when it is in the archive
+    let mut link_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for it in items.iter().filter_map(|i| i.link.as_ref().map(|t| (i.path.clone(), t.clone()))) {
+        link_of.insert(it.0, it.1);
+    }
+    for it in items.iter().filter(|i| i.link.is_some()) {
+        let target = it.link.as_deref().unwrap_or_default();
+        let mut cur = it.path.clone();
+        let mut dst = target.to_string();
+        let mut hops = 0;
+        let resolved = loop {
+            if hops > 64 {
+                break None; // link chain loop
+            }
+            hops += 1;
+            let full = resolve_path(&parent_of(&cur), &dst);
+            if let Some(&idx) = by_path.get(&full) {
+                break Some(idx);
+            }
+            match link_of.get(&full) {
+                Some(next) => {
+                    cur = full;
+                    dst = next.clone();
+                }
+                None => break None,
+            }
+        };
+        if let Some(idx) = resolved {
+            out.push(PlanEntry {
+                env_rel: it.path.clone(),
+                mode: out[idx].mode,
+                hash: out[idx].hash.clone(),
+                size: out[idx].size,
+                exe_name: None,
+            });
+        }
+    }
+
+    // --- layout: drop the archive's own top directory ---------------------
+    // A release tarball unpacks to `htop-3.3.0/…`; the package already
+    // lives in `/opt/skid/htop-3.3.0/`, so keeping it would only nest.
+    let paths: Vec<String> = out.iter().map(|e| e.env_rel.clone()).collect();
+    let strip = common_top(&paths);
+    for e in out.iter_mut() {
+        let rel = match &strip {
+            Some(top) => e.env_rel.strip_prefix(top).unwrap_or(&e.env_rel).to_string(),
+            None => e.env_rel.clone(),
+        };
+        e.env_rel = format!("{prefix}/{rel}");
+    }
+
+    // --- executables that belong on PATH ---------------------------------
+    let mut bin_cands: Vec<(usize, String)> = Vec::new();
+    let mut root_cands: Vec<(usize, String)> = Vec::new();
+    for (i, rel) in paths.iter().enumerate() {
+        if out[i].mode & 0o111 == 0 {
+            continue;
+        }
+        let view = match &strip {
+            // `strip` keeps its trailing slash, so no further trimming
+            Some(top) => rel.strip_prefix(top).unwrap_or(rel),
+            None => rel,
+        };
+        match exe_view(view) {
+            Some(Exe::Dir(name)) => bin_cands.push((i, name)),
+            Some(Exe::Root(name)) => root_cands.push((i, name)),
+            None => {}
+        }
+    }
+    // Prefer a real `bin/`/`sbin/` tree; otherwise a lone top-level binary
+    // (release tarballs that ship `htop-3.3.0/htop`).
+    let chosen: Vec<(usize, String)> = if !bin_cands.is_empty() {
+        bin_cands
+    } else if root_cands.len() == 1 {
+        root_cands
+    } else {
+        Vec::new()
+    };
+    for (i, name) in chosen {
+        out[i].exe_name = Some(name);
+    }
+
     let _ = archive_sha;
-    Ok(plan)
+    Ok(out)
+}
+
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(i) => path[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Resolve `target` as seen from `base` ("" = archive root). Absolute targets
+/// are reinterpreted as archive-root-relative, which is what a package tree
+/// rooted at `/` means inside `/opt/skid/<pkg>-<ver>`.
+fn resolve_path(base: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !target.starts_with('/') {
+        for p in base.split('/') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+    }
+    for p in target.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Directories that must not be stripped as a redundant archive top level.
+const SYSTEM_TOPS: &[&str] = &[
+    "bin", "sbin", "lib", "lib32", "lib64", "libexec", "usr", "etc", "share", "include", "var",
+    "run", "boot", "dev", "proc", "sys", "tmp", "home", "opt", "root", "man", "doc", "src", "mnt",
+    "media", "srv", "data", "pkg",
+];
+
+/// The single leading directory shared by every member, if it looks like a
+/// release directory (`htop-3.3.0/...`) rather than a system root.
+fn common_top(paths: &[String]) -> Option<String> {
+    let mut first: Option<String> = None;
+    for p in paths {
+        let top = p.split('/').next()?;
+        if !p.contains('/') {
+            return None;
+        }
+        match &first {
+            None => first = Some(top.to_string()),
+            Some(f) if f == top => {}
+            Some(_) => return None,
+        }
+    }
+    let top = first?;
+    if SYSTEM_TOPS.contains(&top.as_str()) {
+        None
+    } else {
+        Some(format!("{top}/"))
+    }
+}
+
+enum Exe {
+    /// Inside `bin/` or `sbin/` (any depth): expose the file name.
+    Dir(String),
+    /// A lone executable at the top of the archive.
+    Root(String),
+}
+
+/// Build scaffolding that ships executable in source tarballs but must never
+/// reach `PATH`: `configure` is not a program anyone wants in `/usr/local/bin`.
+const BUILD_SCRIPTS: &[&str] = &[
+    "configure",
+    "autogen.sh",
+    "config.guess",
+    "config.sub",
+    "configure.ac",
+    "install-sh",
+    "missing",
+    "depcomp",
+    "compile",
+    "libtool",
+    "ltmain.sh",
+    "mkinstalldirs",
+    "py-compile",
+    "test-driver",
+    "ar-lib",
+    "meson",
+    "bootstrap",
+    "buildconf",
+];
+
+fn exe_view(view: &str) -> Option<Exe> {
+    if !view.contains('/') {
+        if BUILD_SCRIPTS.contains(&view) {
+            return None;
+        }
+        return Some(Exe::Root(view.to_string()));
+    }
+    let mut it = view.rsplit('/');
+    let file = it.next()?;
+    let parent = it.next()?;
+    if parent == "bin" || parent == "sbin" {
+        if BUILD_SCRIPTS.contains(&file) {
+            return None;
+        }
+        Some(Exe::Dir(file.to_string()))
+    } else {
+        None
+    }
 }
 
 /// Link one CAS file into the staging tree with the cheapest safe method.
@@ -357,6 +551,112 @@ mod tests {
         assert_eq!(p1.len(), 2); // pkg.toml + x.txt
         assert_eq!(p1[0].hash, p2[0].hash);
         assert!(p1.iter().any(|e| e.env_rel == "gamma-0.1.0/x.txt"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Pack a directory as `.tar.gz`, optionally marking executables and
+    /// adding symbolic links.
+    fn make_tar(dir: &Path, tag: &str, files: &[(&str, &str)], exes: &[&str], links: &[(&str, &str)]) -> PathBuf {
+        let src = dir.join(format!("{tag}-src"));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        for (rel, content) in files {
+            let p = src.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, content).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for rel in exes {
+                std::fs::set_permissions(src.join(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        for (rel, target) in links {
+            let p = src.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, p).unwrap();
+        }
+        let arc = dir.join(format!("{tag}.tar.gz"));
+        crate::tar::pack_tar(&src, &arc).unwrap();
+        arc
+    }
+
+    #[test]
+    fn plan_unpacks_tarball_layout_and_resolves_symlinks() {
+        let d = tmpdir("tarplan");
+        let store = Store::open(&d.join("cache")).unwrap();
+        let arc = make_tar(
+            &d,
+            "htop",
+            &[
+                ("htop-3.3.0/htop", "#!/bin/sh\necho htop\n"),
+                ("htop-3.3.0/README", "not executable"),
+                ("htop-3.3.0/lib/libfoo.so.1.2.3", "ELF bytes"),
+            ],
+            &["htop-3.3.0/htop"],
+            &[("htop-3.3.0/lib/libfoo.so.1", "libfoo.so.1.2.3")],
+        );
+
+        let plan = plan_package(&store, &arc, "htop", "3.3.0", "x").unwrap();
+
+        // the archive's own top directory is not nested inside the prefix
+        assert!(
+            !plan.iter().any(|e| e.env_rel.contains("htop-3.3.0/htop-3.3.0")),
+            "{:#?}",
+            plan
+        );
+        let exe = plan.iter().find(|e| e.env_rel == "htop-3.3.0/htop").expect("exe entry");
+        assert_eq!(exe.exe_name.as_deref(), Some("htop"));
+
+        // a `.so` symlink materializes as its target's content
+        let link = plan
+            .iter()
+            .find(|e| e.env_rel == "htop-3.3.0/lib/libfoo.so.1")
+            .expect("symlink entry");
+        let target = plan
+            .iter()
+            .find(|e| e.env_rel == "htop-3.3.0/lib/libfoo.so.1.2.3")
+            .expect("target entry");
+        assert_eq!(link.hash, target.hash, "symlink reuses the target's CAS object");
+        assert_eq!(link.size, target.size);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_prefers_bin_over_a_top_level_binary() {
+        let d = tmpdir("tarbin");
+        let store = Store::open(&d.join("cache")).unwrap();
+        let arc = make_tar(
+            &d,
+            "tool",
+            &[("tool-1.0/bin/tool", "x"), ("tool-1.0/setup", "y")],
+            &["tool-1.0/bin/tool", "tool-1.0/setup"],
+            &[],
+        );
+        let plan = plan_package(&store, &arc, "tool", "1.0", "x").unwrap();
+        let bin = plan.iter().find(|e| e.env_rel == "tool-1.0/bin/tool").unwrap();
+        assert_eq!(bin.exe_name.as_deref(), Some("tool"));
+        let setup = plan.iter().find(|e| e.env_rel == "tool-1.0/setup").unwrap();
+        assert_eq!(setup.exe_name, None, "a real bin/ tree wins over setup");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_reads_bz2_tarballs() {
+        let d = tmpdir("tarbz2");
+        let store = Store::open(&d.join("cache")).unwrap();
+        let arc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo.tar.bz2");
+        let plan = plan_package(&store, &arc, "demo", "1.0", "x").unwrap();
+        let exe = plan.iter().find(|e| e.env_rel == "demo-1.0/bin/demo").expect("member");
+        assert_eq!(exe.exe_name.as_deref(), Some("demo"));
+        let readme = plan.iter().find(|e| e.env_rel == "demo-1.0/README").expect("member");
+        assert_eq!(readme.mode & 0o111, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

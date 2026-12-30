@@ -6,6 +6,8 @@
 //! non-`std` code is raw `extern "C"` OS bindings in [`sys`].
 
 
+pub mod bzip2;
+pub mod archive;
 pub mod cli;
 pub mod codec;
 pub mod index;
@@ -21,5 +23,6 @@ pub mod skoml;
 pub mod solver;
 pub mod store;
 pub mod sys;
+pub mod tar;
 pub mod ui;
 

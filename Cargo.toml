@@ -1,9 +1,9 @@
 [package]
 name = "skid"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "skid - a zero-dependency, zero-copy package manager"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 # Zero external crates by design: everything (index, solver, codec, net, sys)
 # is implemented in-tree against std + raw OS externs.

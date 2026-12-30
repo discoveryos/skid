@@ -582,6 +582,45 @@ fn is_sha256(s: &str) -> bool {
 
 /// Make sure the archive for `url`/`sha` is available locally, returning the
 /// path to read the package from (inside the CAS when the checksum is known).
+/// Download over TLS.
+///
+/// A zero-dependency crate cannot ship a TLS stack, and writing one would be
+/// a security liability, so skid leans on `curl`/`wget` for HTTPS exactly the
+/// way the index clone leans on `git`. Plain `http://` still uses the
+/// built-in client.
+fn fetch_https(url: &str) -> Result<Vec<u8>, String> {
+    let attempts: [(&str, Vec<&str>); 2] = [
+        ("curl", vec!["-fsSL", "--connect-timeout", "20", url]),
+        ("wget", vec!["-qO-", "--timeout=20", url]),
+    ];
+    let mut last = String::new();
+    let mut seen_tool = false;
+    for (prog, args) in attempts {
+        match std::process::Command::new(prog).args(&args).output() {
+            Err(_) => continue, // not installed, try the next one
+            Ok(out) => {
+                seen_tool = true;
+                if out.status.success() {
+                    return Ok(out.stdout);
+                }
+                let err = String::from_utf8_lossy(&out.stderr);
+                last = if err.trim().is_empty() {
+                    format!("{prog}: exit {}", out.status)
+                } else {
+                    format!("{prog}: {}", err.trim())
+                };
+            }
+        }
+    }
+    if seen_tool {
+        Err(format!("fetch {url}: {last}"))
+    } else {
+        Err(format!(
+            "fetch {url}: https:// needs `curl` or `wget` on PATH (skid does not bundle TLS)"
+        ))
+    }
+}
+
 fn ensure_archive(
     ui: &Ui,
     store: &Store,
@@ -614,18 +653,23 @@ fn ensure_archive(
             match crate::net::cache_get(&cache, url) {
                 Some(b) => (Some(b), None),
                 None => {
-                    let mut client = HttpClient::new();
-                    ui.debug(&format!("GET {url}"));
-                    let resp = client
-                        .get(url)
-                        .map_err(|e| format!("fetch {url}: {e}"))?;
-                    if !resp.is_success() {
-                        return Err(format!(
-                            "fetch {url}: HTTP {} {}",
-                            resp.status, resp.reason
-                        ));
-                    }
-                    let body = resp.body;
+                    let body = if url.starts_with("https://") {
+                        ui.debug(&format!("GET {url} (via curl/wget)"));
+                        fetch_https(url)?
+                    } else {
+                        let mut client = HttpClient::new();
+                        ui.debug(&format!("GET {url}"));
+                        let resp = client
+                            .get(url)
+                            .map_err(|e| format!("fetch {url}: {e}"))?;
+                        if !resp.is_success() {
+                            return Err(format!(
+                                "fetch {url}: HTTP {} {}",
+                                resp.status, resp.reason
+                            ));
+                        }
+                        resp.body
+                    };
                     crate::net::cache_put(&cache, url, &body)
                         .map_err(|e| format!("cache {url}: {e}"))?;
                     (Some(body), None)
@@ -634,7 +678,7 @@ fn ensure_archive(
         }
     } else if url.contains("://") {
         return Err(format!(
-            "{label}: unsupported URL scheme in '{url}' (http:// only)"
+            "{label}: unsupported URL scheme in '{url}' (http:// and https:// only)"
         ));
     } else {
         // Local filesystem path (demo / air-gapped registries).
@@ -1628,7 +1672,7 @@ fn cmd_pack(args: &Args, ui: &Ui) -> Result<(), String> {
         .pos(0)
         .first()
         .map(PathBuf::from)
-        .ok_or_else(|| "usage: skid pack <dir> [-o out.skdp]".to_string())?;
+        .ok_or_else(|| "usage: skid pack <dir> [-o out.tar.gz]".to_string())?;
     if !dir.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
@@ -1648,7 +1692,16 @@ fn cmd_pack(args: &Args, ui: &Ui) -> Result<(), String> {
         return Ok(());
     }
     ui.step(&format!("packing {}", dir.display()));
-    skdp::pack_skdp(&dir, &out).map_err(|e| format!("pack: {e}"))?;
+    let ext = out
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext == "tar" || ext == "gz" || ext == "tgz" {
+        // .tar / .tar.gz: the same containers the manifests index downloads.
+        crate::tar::pack_tar(&dir, &out).map_err(|e| format!("pack: {e}"))?;
+    } else {
+        skdp::pack_skdp(&dir, &out).map_err(|e| format!("pack: {e}"))?;
+    }
     let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
     let digest = crate::codec::sha256_file(&out)
         .map(|d| crate::codec::hex(&d))
