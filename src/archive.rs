@@ -1,4 +1,4 @@
-//! Archive dispatch: `.skdp`, `.tar`, `.tar.gz` and `.tar.bz2`.
+//! Archive dispatch: `.skdp`, `.tar`, `.tar.gz`, `.tar.bz2` and `.tar.xz`.
 //!
 //! Manifest releases point at upstream tarballs, so the linker must not care
 //! which container a package arrives in. The format is sniffed from the
@@ -42,6 +42,8 @@ impl Archive {
             crate::codec::gzip_decompress(&raw)?
         } else if crate::bzip2::is_bzip2(&raw) {
             crate::bzip2::decompress(&raw)?
+        } else if crate::xz::is_xz(&raw) {
+            crate::xz::decompress(&raw)?
         } else {
             raw
         };
@@ -49,7 +51,7 @@ impl Archive {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{}: unsupported archive format (expected .skdp, .tar, .tar.gz or .tar.bz2)",
+                    "{}: unsupported archive format (expected .skdp, .tar, .tar.gz, .tar.bz2 or .tar.xz)",
                     path.display()
                 ),
             ));

@@ -41,12 +41,12 @@ Once installed, skid keeps itself current:
 ```console
 $ skid upgrade --check
 → checking github.com/discoveryos/skid for the latest release
-skid 0.1.1 → 0.1.2 available
+skid 0.1.1 → 0.1.3 available
         info run `skid upgrade` to install it
 
 $ skid upgrade
-→ downloading https://github.com/discoveryos/skid/releases/download/v0.1.2/skid-v0.1.2-aarch64-linux.tar.gz
-skid 0.1.1 → 0.1.2
+→ downloading https://github.com/discoveryos/skid/releases/download/v0.1.3/skid-v0.1.3-aarch64-linux.tar.gz
+skid 0.1.1 → 0.1.3
         info replaced /usr/local/bin/skid
 ```
 
@@ -58,8 +58,8 @@ is asked for only when the binary's directory is not writable by you.
 
 | Asset | Size | |
 | --- | --- | --- |
-| `skid-v0.1.2-x86_64-linux.tar.gz` | see `./release.sh` | x86_64, static `musl` |
-| `skid-v0.1.2-aarch64-linux.tar.gz` | see `./release.sh` | aarch64, static `musl` |
+| `skid-v0.1.3-x86_64-linux.tar.gz` | see `./release.sh` | x86_64, static `musl` |
+| `skid-v0.1.3-aarch64-linux.tar.gz` | see `./release.sh` | aarch64, static `musl` |
 
 Both prebuilts are **static `musl` PIE binaries**, so one archive per
 architecture runs on any Linux distribution — no `libc` version coupling and
@@ -118,11 +118,20 @@ obvious home; names starting with a digit or symbol go under `#`.
    from `release.skoml`, or a source build from `build.skoml` when nothing
    fits;
 5. **installs** — extracts into `/opt/skid/<name>-<version>` and links the
-   main executable into `/usr/local/bin`.
+   main executable into `/usr/local/bin`;
+6. **builds** — when `build.skoml` declares a recipe (`build with …`),
+   every tool in `requires` is first checked on `PATH` — the run stops
+   with the missing names before anything is written — then the tree is
+   unshared from the store so the recipe can write to it, the recipe runs,
+   and the sources it never touched are deleted: an installed package
+   carries its program, not the tree it was compiled from.
 
 `skid remove <pkg>` reverses exactly that: it drops every `PATH` entry
 pointing into `/opt/skid/<pkg>-<version>`, then deletes the tree file by
-file behind a progress bar, leaving the other packages untouched.
+file behind a progress bar. Whatever only that package needed goes with
+it — its dependency closure is swept when no other installed package still
+needs it, so `skid remove htop` does not leave `ncurses` behind — while
+anything still required elsewhere stays.
 
 Packages live in `/opt/skid`, one directory per version, so two versions of
 the same program never fight. `/usr/local/bin` holds only symlinks, which
@@ -175,7 +184,7 @@ glibc/musl.
 | --- | --- |
 | `skid install <pkg>…` | update index, resolve, install system-wide (sudo) |
 | `skid install` | install the package set in `./pkg.toml` into `./env` |
-| `skid remove <pkg>` | uninstall: unlink from `PATH`, delete the install tree |
+| `skid remove <pkg>` | uninstall: unlink from `PATH`, delete the tree, sweep orphaned deps |
 | `skid search <term>` | search the manifests checkout (falls back to the index) |
 | `skid update-index` | `git pull` the manifests repo, rebuild the index |
 | `skid upgrade [--check]` | self-update: fetch the newest release and swap this binary |
@@ -210,12 +219,16 @@ Environment: `$SKID_CACHE` (store root), `$SKID_INDEX`, `$SKID_ENV`,
 | `.tar` | POSIX ustar — read and written |
 | `.tar.gz` | ustar inside gzip — read and written |
 | `.tar.bz2` | ustar inside bzip2 — read and written (Huffman + MTF + BWT inverse, CRCs checked) |
+| `.tar.xz` | ustar inside xz — read (XZ container: streams, blocks, index, footer; LZMA2 range coder with a dictionary ring; CRC32 / CRC64 / SHA-256 / none checks) |
 
-All four share one extractor with parallel fan-out across CPU cores and
+All five share one extractor with parallel fan-out across CPU cores and
 `safe_join` path-traversal protection (no `..`, no absolute paths). The
 format is sniffed from **magic bytes**, never the file name.
-`.tar.xz` and `.zip` are **not** supported: xz would need an LZMA2 range
-coder written from scratch, and gzip already covers the compression need.
+`.zip` is **not** supported — it is deflate-only and a `.tar.gz` covers the
+same ground. The xz decoder had to be written from scratch (range coder,
+dictionary ring, block/index/footer walker) because skid has zero external
+crates; filters other than LZMA2 — the optional BCJ executable filters —
+are rejected with a clear error rather than mis-decoded.
 
 Packing is deterministic — lexicographic sort, fixed field order — so the
 same directory always produces byte-identical archives.
@@ -404,7 +417,7 @@ work at all.
 ```console
 $ cargo build --release
 $ cargo test          # 100+ tests: unit tests per module + tests/cli.rs
-$ ./release.sh        # both static prebuilts: skid-v0.1.2-{x86_64,aarch64}-linux.tar.gz
+$ ./release.sh        # both static prebuilts: skid-v0.1.3-{x86_64,aarch64}-linux.tar.gz
 ```
 
 Release profile: `opt-level = "z"`, `lto`, `codegen-units = 1`,

@@ -255,7 +255,7 @@ fn manifests_repo_installs_system_wide() {
             format!("package is {pkg}\nversion is {ver}\n{deps}"),
         )
         .unwrap();
-        std::fs::write(format!("{d}/build.skoml"), "build with make\n").unwrap();
+        std::fs::write(format!("{d}/build.skoml"), "build with true\n").unwrap();
         std::fs::write(
             format!("{d}/release.skoml"),
             format!("release is artifacts/{pkg}-{ver}.skdp\nmain executable is bin/{pkg}\n"),
@@ -352,17 +352,20 @@ fn manifests_repo_installs_system_wide() {
         "--offline",
     ]);
     assert!(out.contains("removed alpha"), "{out}");
+    assert!(out.contains("orphan"), "{out}");
 
-    // the tree and the PATH link are gone; unrelated packages survive
+    // the tree and the PATH link are gone, and so are the packages only
+    // alpha needed — beta and gamma were pulled in for it and nothing
+    // else is installed, so they are swept as orphans
     assert!(!Path::new(&prefix).join("alpha-1.0.0").exists(), "alpha removed");
     assert!(!Path::new(&prefix).join("bin/alpha").exists(), "link removed");
     assert!(
-        Path::new(&prefix).join("beta-1.2.0").exists(),
-        "beta untouched"
+        !Path::new(&prefix).join("beta-1.2.0").exists(),
+        "beta swept as alpha's orphan"
     );
     assert!(
-        Path::new(&prefix).join("gamma-0.4.1").exists(),
-        "gamma untouched"
+        !Path::new(&prefix).join("gamma-0.4.1").exists(),
+        "gamma swept with beta"
     );
 
     // removing something that is not installed says so instead of failing oddly
@@ -484,6 +487,139 @@ fn bad_inputs_produce_useful_errors() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("ghost"), "names the missing package: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+}
+
+#[test]
+fn build_recipe_runs_and_sources_are_cleaned() {
+    let dir = scratch("build-run");
+    let root = dir.to_str().unwrap();
+    let mroot = format!("{root}/mf");
+    let prefix = format!("{root}/opt");
+    let store = format!("{root}/cache");
+
+    // An artifact that ships both a binary and a source file.
+    let art = format!("{root}/art");
+    std::fs::create_dir_all(format!("{art}/bin")).unwrap();
+    std::fs::create_dir_all(format!("{art}/src")).unwrap();
+    std::fs::write(format!("{art}/bin/maker"), "#!/bin/sh\necho maker 1.0.0\n").unwrap();
+    std::fs::write(format!("{art}/src/orig.c"), "int main(){}\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(format!("{art}/bin/maker"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
+    ok(&["pack", &art, "-o", &format!("{root}/maker-1.0.0.skdp")]);
+
+    let d = format!("{mroot}/manifests/M/maker");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::create_dir_all(format!("{mroot}/artifacts")).unwrap();
+    std::fs::copy(
+        format!("{root}/maker-1.0.0.skdp"),
+        format!("{mroot}/artifacts/maker-1.0.0.skdp"),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{d}/src.skoml"),
+        "package is maker\nversion is 1.0.0\n",
+    )
+    .unwrap();
+    // rewrite the shipped binary and leave a marker; the untouched
+    // src/ tree must not survive the build
+    std::fs::write(
+        format!("{d}/build.skoml"),
+        "build with printf '#!/bin/sh\\necho maker 1.0.0\\n' > bin/maker && chmod +x bin/maker\nbuild with touch built-by-skid\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{d}/release.skoml"),
+        "release is artifacts/maker-1.0.0.skdp\nmain executable is bin/maker\n",
+    )
+    .unwrap();
+
+    ok(&["update-index", "--manifests", &mroot, "--store", &store, "--offline"]);
+    let out = ok(&[
+        "install",
+        "maker",
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--prefix",
+        &prefix,
+        "--offline",
+    ]);
+    assert!(out.contains("installed"), "{out}");
+
+    let pkg = format!("{prefix}/maker-1.0.0");
+    assert!(Path::new(&pkg).join("built-by-skid").exists(), "recipe ran");
+    assert!(
+        !Path::new(&pkg).join("src/orig.c").exists(),
+        "untouched source cleaned up"
+    );
+    assert!(!Path::new(&pkg).join("src").exists(), "empty source dir pruned");
+    assert!(Path::new(&pkg).join("bin/maker").exists(), "built binary kept");
+    assert!(Path::new(&prefix).join("bin/maker").exists(), "linked on PATH");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_build_tools_fail_before_anything_is_written() {
+    let dir = scratch("build-tools");
+    let root = dir.to_str().unwrap();
+    let mroot = format!("{root}/mf");
+    let prefix = format!("{root}/opt");
+    let store = format!("{root}/cache");
+
+    let art = format!("{root}/art");
+    std::fs::create_dir_all(format!("{art}/bin")).unwrap();
+    std::fs::write(format!("{art}/bin/needy"), "#!/bin/sh\n").unwrap();
+    ok(&["pack", &art, "-o", &format!("{root}/needy-1.0.0.skdp")]);
+
+    let d = format!("{mroot}/manifests/N/needy");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::create_dir_all(format!("{mroot}/artifacts")).unwrap();
+    std::fs::copy(
+        format!("{root}/needy-1.0.0.skdp"),
+        format!("{mroot}/artifacts/needy-1.0.0.skdp"),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{d}/src.skoml"),
+        "package is needy\nversion is 1.0.0\nrequires skid-no-such-tool-xyz\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{d}/build.skoml"), "build with touch x\n").unwrap();
+    std::fs::write(
+        format!("{d}/release.skoml"),
+        "release is artifacts/needy-1.0.0.skdp\nmain executable is bin/needy\n",
+    )
+    .unwrap();
+
+    ok(&["update-index", "--manifests", &mroot, "--store", &store, "--offline"]);
+    let out = run(&[
+        "install",
+        "needy",
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--prefix",
+        &prefix,
+        "--offline",
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("skid-no-such-tool-xyz"), "err: {err}");
+    // the check runs before anything is fetched or written
+    assert!(
+        !Path::new(&prefix).join("needy-1.0.0").exists(),
+        "nothing installed"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

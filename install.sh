@@ -8,7 +8,7 @@
 # falls back to building from source with cargo.
 #
 # Environment overrides:
-#   SKID_VERSION  release to install        (default: 0.1.2)
+#   SKID_VERSION  release to install        (default: 0.1.3)
 #   SKID_URL      exact archive URL         (overrides version lookup)
 #   SKID_PREFIX   install prefix            (default: /usr/local)
 #   SKID_FORCE=1  reinstall even if present
@@ -16,7 +16,7 @@
 set -eu
 
 REPO="discoveryos/skid"
-VERSION="${SKID_VERSION:-0.1.2}"
+VERSION="${SKID_VERSION:-0.1.3}"
 PREFIX="${SKID_PREFIX:-/usr/local}"
 DEST="$PREFIX/bin/skid"
 

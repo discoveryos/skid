@@ -243,7 +243,7 @@ enum Exe {
 
 /// Build scaffolding that ships executable in source tarballs but must never
 /// reach `PATH`: `configure` is not a program anyone wants in `/usr/local/bin`.
-const BUILD_SCRIPTS: &[&str] = &[
+pub(crate) const BUILD_SCRIPTS: &[&str] = &[
     "configure",
     "autogen.sh",
     "config.guess",
@@ -657,6 +657,19 @@ mod tests {
         assert_eq!(exe.exe_name.as_deref(), Some("demo"));
         let readme = plan.iter().find(|e| e.env_rel == "demo-1.0/README").expect("member");
         assert_eq!(readme.mode & 0o111, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn plan_reads_xz_tarballs() {
+        // same payload as demo.tar.bz2, packed by the xz CLI — sniffing,
+        // LZMA2 decoding and tar parsing all have to line up
+        let d = tmpdir("tarxz");
+        let store = Store::open(&d.join("cache")).unwrap();
+        let arc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/demo.tar.xz");
+        let plan = plan_package(&store, &arc, "demo", "1.0", "x").unwrap();
+        let exe = plan.iter().find(|e| e.env_rel == "demo-1.0/bin/demo").expect("member");
+        assert_eq!(exe.exe_name.as_deref(), Some("demo"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

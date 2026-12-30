@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::index::{self, IndexView};
+use crate::build;
 use crate::linker::{self, PlanEntry};
 use crate::lockfile::Lockfile;
 use crate::manifest::Manifest;
@@ -835,6 +836,7 @@ fn install_pipeline(args: &Args, ui: &Ui, relock: bool) -> Result<(), String> {
         return Ok(());
     }
 
+
     let env = env_dir(args);
     if lock.packages.is_empty() && !env.exists() {
         ui.success("nothing to install (no dependencies)");
@@ -1003,6 +1005,21 @@ fn target_layout(args: &Args) -> (PathBuf, PathBuf) {
 }
 
 /// Every file under `dir` as `(path, size)`, sorted for stable progress.
+/// Installed trees for `name` under `prefix`: `<name>` or `<name>-<version>`.
+fn installed_dirs(prefix: &Path, name: &str) -> Vec<PathBuf> {
+    let key = format!("{name}-");
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(prefix) {
+        for e in rd.flatten() {
+            let f = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() && (f == name || f.starts_with(&key)) {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
 fn walk_files(dir: &Path) -> Vec<(PathBuf, u64)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1104,6 +1121,34 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         return Ok(());
     }
 
+    // 4b. the manifests carry the build recipes — read them once, and make
+    // sure every tool a recipe names exists on PATH before writing anything.
+    let entries: Vec<manifests::Entry> = if mroot.exists() {
+        manifests::walk(&mroot).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for p in &lock.packages {
+        let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&p.name)) else {
+            continue;
+        };
+        if build::real_steps(&e.skoml.build).is_empty() {
+            continue;
+        }
+        for t in build::missing_tools(&e.skoml.requires) {
+            if !missing.contains(&t) {
+                missing.push(t);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "these packages build from source and need tools that are not on PATH: {} — install them first, then run `skid install` again",
+            missing.join(", ")
+        ));
+    }
+
     // 5. fetch + plan.
     ui.step(&format!("fetching {} package(s)", lock.packages.len()));
     let mut plan: Vec<PlanEntry> = Vec::new();
@@ -1158,19 +1203,107 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         ui.progress_done();
     }
 
-    // 7. expose every executable on PATH via /usr/local/bin symlinks.
+    // 6b. run each package's build recipe, then drop the sources the build
+    // never touched — an installed package carries its program, not the
+    // tree it was compiled from. A failed recipe stops here, with its
+    // sources left in place for debugging.
+    if entries.is_empty() && !lock.packages.is_empty() {
+        ui.info("no manifests checkout — build recipes unavailable, skipping");
+    }
+    let arch = std::env::consts::ARCH;
+    let libc = crate::skoml::libc();
+    let mut built = 0usize;
+    let mut cleaned = 0usize;
+    let mut built_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_build: BTreeSet<String> = BTreeSet::new();
+    for p in &lock.packages {
+        if !seen_build.insert(p.name.clone()) {
+            continue;
+        }
+        let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&p.name)) else {
+            continue;
+        };
+        let raw = build::real_steps(&e.skoml.build);
+        if raw.is_empty() {
+            continue; // prebuilt: nothing to compile
+        }
+        let exact = prefix.join(format!("{}-{}", p.name, p.version));
+        let dir = if exact.is_dir() {
+            exact
+        } else {
+            match installed_dirs(&prefix, &p.name).into_iter().next() {
+                Some(d) => d,
+                None => continue,
+            }
+        };
+        let dir_str = dir.display().to_string();
+        let steps: Vec<String> = raw
+            .iter()
+            .map(|s| e.skoml.expand(s, arch, libc, &dir_str))
+            .collect();
+        ui.step(&format!(
+            "building {} {} ({} step(s))",
+            p.name,
+            p.version,
+            steps.len()
+        ));
+        let started = std::time::Instant::now();
+        // the recipe must be able to write its own tree: break the CAS
+        // hardlinks first, or every `> file` fails with permission denied
+        let unshared = build::unshare_tree(&dir)
+            .map_err(|e| format!("prepare {} for building: {e}", dir.display()))?;
+        if unshared > 0 {
+            ui.debug(&format!("{p_name}: {unshared} file(s) unshared from the store", p_name = p.name));
+        }
+        let snap = build::snapshot(&dir).map_err(|e| format!("snapshot {}: {e}", dir.display()))?;
+        build::run(ui, &p.name, &dir, &steps)?;
+        let gone = build::drop_untouched_sources(&dir, &snap)
+            .map_err(|e| format!("clean {}: {e}", dir.display()))?;
+        cleaned += gone;
+        built += 1;
+        built_dirs.push((p.name.clone(), dir));
+        ui.debug(&format!(
+            "{} built in {} ms, {} source file(s) removed",
+            p.name,
+            started.elapsed().as_millis(),
+            gone
+        ));
+    }
+    if built > 0 {
+        ui.info(&format!(
+            "built {built} package(s) from source, {cleaned} source file(s) cleaned"
+        ));
+    }
+
+    // 7. expose every executable on PATH via /usr/local/bin symlinks:
+    // everything under bin/ and sbin/ (multi-binary packages link all of
+    // them), plus a lone top-level binary the planner chose as the main
+    // executable — never a build script, never a data file.
     let mut linked = 0usize;
     if dir_writable(&bindir) {
         for e in &plan {
-            let Some(exe) = &e.env_rel.split('/').last() else {
-                continue;
+            let file = match e.env_rel.rsplit('/').next() {
+                Some(f) if !f.is_empty() => f,
+                _ => continue,
             };
-            // only real executables, not data files that happen to be last
-            if !e.env_rel.contains("/bin/") && !e.env_rel.contains("/sbin/") {
+            let in_bin = e.env_rel.contains("/bin/") || e.env_rel.contains("/sbin/");
+            if !in_bin && e.exe_name.is_none() {
+                continue;
+            }
+            if crate::linker::BUILD_SCRIPTS.contains(&file) {
                 continue;
             }
             let target = prefix.join(&e.env_rel);
-            let link = bindir.join(exe);
+            let Ok(meta) = std::fs::metadata(&target) else {
+                continue;
+            };
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            let link = bindir.join(file);
             let _ = std::fs::remove_file(&link);
             if std::os::unix::fs::symlink(&target, &link).is_ok() {
                 linked += 1;
@@ -1178,6 +1311,68 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
             }
         }
     }
+
+    // 7b. a build produces binaries the archive never shipped: link every
+    // executable a built package now carries under bin/ and sbin/, plus the
+    // manifest's declared main executable when it lives at the package root.
+    if dir_writable(&bindir) {
+        for (name, _) in &built_dirs {
+            for d in installed_dirs(&prefix, name) {
+                for sub in ["bin", "sbin"] {
+                    let Ok(rd) = std::fs::read_dir(d.join(sub)) else {
+                        continue;
+                    };
+                    for f in rd.flatten() {
+                        let path = f.path();
+                        let Ok(meta) = std::fs::metadata(&path) else {
+                            continue;
+                        };
+                        {
+                            use std::os::unix::fs::PermissionsExt as _;
+                            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                                continue;
+                            }
+                        }
+                        let file = f.file_name().to_string_lossy().into_owned();
+                        if crate::linker::BUILD_SCRIPTS.contains(&file.as_str()) {
+                            continue;
+                        }
+                        let link = bindir.join(&file);
+                        if link.exists() {
+                            continue;
+                        }
+                        if std::os::unix::fs::symlink(&path, &link).is_ok() {
+                            linked += 1;
+                            ui.debug(&format!("{} -> {}", link.display(), path.display()));
+                        }
+                    }
+                }
+                // the manifest's `main executable` at the package root
+                if let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+                    let main = e.skoml.main_exe.clone().or_else(|| e.skoml.build_exe.clone());
+                    if let Some(rel) = main {
+                        let target = d.join(&rel);
+                        if !rel.contains('/') && target.is_file() {
+                            let file = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+                            let link = bindir.join(&file);
+                            if !link.exists() {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                let exec = std::fs::metadata(&target)
+                                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                                    .unwrap_or(false);
+                                if exec && std::os::unix::fs::symlink(&target, &link).is_ok() {
+                                    linked += 1;
+                                    ui.debug(&format!("{} -> {}", link.display(), target.display()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
 
     let mut hashes: BTreeSet<String> = plan.iter().map(|e| e.hash.clone()).collect();
     hashes.extend(archive_hashes);
@@ -1211,24 +1406,63 @@ fn system_remove(args: &Args, ui: &Ui) -> Result<(), String> {
     ensure_sudo(&prefix, &bindir)?;
 
     // Installed trees are `<prefix>/<name>-<version>` (or plain `<name>`).
-    let key = format!("{name}-");
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    match std::fs::read_dir(&prefix) {
-        Ok(rd) => {
-            for e in rd.flatten() {
-                let fname = e.file_name().to_string_lossy().into_owned();
-                if e.path().is_dir() && (fname == name || fname.starts_with(&key)) {
-                    dirs.push(e.path());
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("read {}: {e}", prefix.display())),
-    }
+    let mut dirs = installed_dirs(&prefix, name);
     if dirs.is_empty() {
         return Err(format!(
             "'{name}' is not installed under {} — nothing to remove",
             prefix.display()
+        ));
+    }
+
+    // Orphan sweep: packages that only the removed one needed go with it,
+    // so `skid remove htop` does not leave ncurses behind. Anything a
+    // remaining installed package still needs (transitively) stays.
+    let mut swept: Vec<String> = Vec::new();
+    let store = store_root(args)?;
+    let mroot = manifests::repo_dir(&args.manifests, store.root());
+    if let Ok(entries) = manifests::walk(&mroot) {
+        let closure_of = |start: &str| -> BTreeSet<String> {
+            let mut out: BTreeSet<String> = BTreeSet::new();
+            let mut stack = vec![start.to_string()];
+            while let Some(n) = stack.pop() {
+                if !out.insert(n.clone()) {
+                    continue;
+                }
+                if let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&n)) {
+                    for (d, _) in &e.skoml.depends {
+                        stack.push(d.clone());
+                    }
+                }
+            }
+            out
+        };
+        let needed = closure_of(name);
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        for e in &entries {
+            if needed.contains(&e.name) || e.name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if installed_dirs(&prefix, &e.name).is_empty() {
+                continue;
+            }
+            keep.extend(closure_of(&e.name));
+        }
+        for n in &needed {
+            if n == name || keep.contains(n) {
+                continue;
+            }
+            let d = installed_dirs(&prefix, n);
+            if !d.is_empty() {
+                swept.push(n.clone());
+                dirs.extend(d);
+            }
+        }
+    }
+    if !swept.is_empty() {
+        ui.info(&format!(
+            "also removing {} orphaned package(s): {}",
+            swept.len(),
+            swept.join(", ")
         ));
     }
 

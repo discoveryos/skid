@@ -7,6 +7,7 @@
 
 
 pub mod bzip2;
+pub mod build;
 pub mod archive;
 pub mod cli;
 pub mod codec;
@@ -25,4 +26,5 @@ pub mod store;
 pub mod sys;
 pub mod tar;
 pub mod ui;
+pub mod xz;
 
