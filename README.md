@@ -22,6 +22,34 @@ UI and the argument parser are all in-tree; the only non-`std` code is raw
 
 ---
 
+## Install
+
+```console
+$ curl -fsSL https://raw.githubusercontent.com/discoveryos/skid/main/install.sh | sh
+→ downloaded skid v0.1.0 (aarch64)
+          ok skid 0.1.0 → /usr/local/bin/skid
+```
+
+[`install.sh`](install.sh) detects the architecture, downloads the matching
+prebuilt from GitHub Releases and puts it on `PATH` — into `$SKID_PREFIX/bin`
+(default `/usr/local/bin`), using `sudo` only when that is not writable and
+falling back to `~/.local/bin` if sudo is unavailable. When no prebuilt
+matches your architecture it clones the repo and builds with `cargo`.
+
+| Variable | Effect |
+| --- | --- |
+| `SKID_VERSION` | which release to install (default `0.1.0`) |
+| `SKID_URL` | exact archive URL, bypassing the release lookup |
+| `SKID_PREFIX` | install prefix (default `/usr/local`) |
+| `SKID_FORCE=1` | reinstall even if `skid` is already on `PATH` |
+| `SKID_BUILD=1` | skip the download and always build from source |
+
+```console
+$ SKID_BUILD=1 curl -fsSL https://raw.githubusercontent.com/discoveryos/skid/main/install.sh | sh
+```
+
+---
+
 ## How it works
 
 skid is built around a **manifests repository** — a GitHub repo, arranged
