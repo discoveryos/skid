@@ -112,7 +112,7 @@ glibc/musl.
 | `skid install <pkg>…` | update index, resolve, install system-wide (sudo) |
 | `skid install` | install the package set in `./pkg.toml` into `./env` |
 | `skid remove <pkg>` | uninstall: unlink from `PATH`, delete the install tree |
-| `skid search <term>` | search the manifests (name and source URL) |
+| `skid search <term>` | search the manifests checkout (falls back to the index) |
 | `skid update-index` | `git pull` the manifests repo, rebuild the index |
 | `skid sync` | install exactly what `pkg.lock` says |
 | `skid update` | drop the lockfile and re-resolve |

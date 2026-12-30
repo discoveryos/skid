@@ -1382,7 +1382,8 @@ fn cmd_gc(args: &Args, ui: &Ui) -> Result<(), String> {
     Ok(())
 }
 
-/// `skid search <term>` — find packages in the manifests repository.
+/// `skid search <term>` — find packages in the manifests checkout, falling
+/// back to the compiled index when there is no checkout at the default path.
 fn cmd_search(args: &Args, ui: &Ui) -> Result<(), String> {
     let term = args
         .pos(0)
@@ -1390,22 +1391,58 @@ fn cmd_search(args: &Args, ui: &Ui) -> Result<(), String> {
         .ok_or_else(|| "usage: skid search <term>".to_string())?;
     let store = store_root(args)?;
     let root = manifests::repo_dir(&args.manifests, store.root());
-    if !root.exists() {
+
+    // 1. The source checkout is richest: source URL, build deps, recipe.
+    if root.exists() {
+        let hits = manifests::search(&root, term)?;
+        if hits.is_empty() {
+            ui.info(&format!("no packages match '{term}'"));
+            return Ok(());
+        }
+        ui.heading(&format!("{} match(es) for '{}'", hits.len(), term));
+        for e in &hits {
+            let ver = e.skoml.version.as_deref().unwrap_or("?");
+            let src = e.skoml.source.as_deref().unwrap_or("-");
+            ui.line(&format!("  {:<24} {:<10} {}", e.name, ver, src));
+        }
+        return Ok(());
+    }
+
+    // 2. No checkout at the default path: search the compiled index — the
+    //    very table `install` resolves against.
+    let idx_path = match &args.index {
+        Some(p) => p.clone(),
+        None => store.root().join("index.skididx"),
+    };
+    if !idx_path.is_file() {
         return Err(format!(
-            "no manifests at {} — run `skid update-index` first",
-            root.display()
+            "no manifests at {} and no index at {} — run `skid update-index` first",
+            root.display(),
+            idx_path.display()
         ));
     }
-    let hits = manifests::search(&root, term)?;
+    let idx = open_index(&idx_path)?;
+    let needle = term.to_ascii_lowercase();
+    let mut hits: Vec<(String, String)> = Vec::new();
+    for id in 0..idx.pkgs().len() {
+        let name = idx.pkg_name(id as u32);
+        if name.to_ascii_lowercase().contains(&needle) {
+            let ver = idx
+                .cand_range(id as u32)
+                .iter()
+                .max_by_key(|c| (c.major, c.minor, c.patch))
+                .map(|c| idx.cand_version_str(c))
+                .unwrap_or_default();
+            hits.push((name.to_string(), ver));
+        }
+    }
     if hits.is_empty() {
         ui.info(&format!("no packages match '{term}'"));
         return Ok(());
     }
     ui.heading(&format!("{} match(es) for '{}'", hits.len(), term));
-    for e in &hits {
-        let ver = e.skoml.version.as_deref().unwrap_or("?");
-        let src = e.skoml.source.as_deref().unwrap_or("-");
-        ui.line(&format!("  {:<24} {:<10} {}", e.name, ver, src));
+    for (name, ver) in &hits {
+        ui.line(&format!("  {name:<24} {ver}"));
     }
     Ok(())
 }
@@ -1428,7 +1465,13 @@ fn cmd_update_index(args: &Args, ui: &Ui) -> Result<(), String> {
             .status()
             .map_err(|e| format!("git pull: {e} (is git installed?)"))?;
         if !st.success() {
-            return Err(format!("git pull failed ({st})"));
+            // A stale or divergent checkout must not brick `skid install`:
+            // warn and keep solving from what is already on disk (apt does
+            // the same — "they have been ignored").
+            ui.warn(&format!(
+                "git pull failed ({st}) — using the existing checkout at {}",
+                dir.display()
+            ));
         }
     } else if dir.join("manifests").is_dir() || looks_like_manifests(&dir) {
         ui.info(&format!("using local manifests at {}", dir.display()));

@@ -284,6 +284,12 @@ fn manifests_repo_installs_system_wide() {
     let out = ok(&["search", "gam", "--manifests", &mroot, "--store", &store]);
     assert!(out.contains("gamma"), "{out}");
 
+    // without --manifests there is no checkout at the default path, so
+    // search must fall back to the compiled index instead of failing
+    let out = ok(&["search", "gam", "--store", &store]);
+    assert!(out.contains("gamma"), "index fallback: {out}");
+    assert!(!out.contains("codeberg"), "index has no source URLs: {out}");
+
     // install it into a user prefix (no sudo: --prefix is user-local)
     let out = ok(&[
         "install",
@@ -378,6 +384,56 @@ fn manifests_repo_installs_system_wide() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_manifests_checkout_still_builds_the_index() {
+    let dir = scratch("stale-index");
+    let root = dir.to_str().unwrap();
+    let mroot = format!("{root}/mf");
+    let store = format!("{root}/cache");
+
+    // git is needed to exercise the pull path; skip quietly without it
+    let have_git = Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !have_git {
+        return;
+    }
+
+    // A real git checkout with no upstream: `git pull --ff-only` fails.
+    let pkg = format!("{mroot}/manifests/A/alpha");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        format!("{pkg}/src.skoml"),
+        "package is alpha\nversion is 1.0.0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{pkg}/release.skoml"),
+        "release is artifacts/alpha-1.0.0.skdp\nmain executable is bin/alpha\n",
+    )
+    .unwrap();
+    let st = Command::new("git")
+        .args(["init", "-q", &mroot])
+        .status()
+        .expect("git init");
+    assert!(st.success());
+
+    // The pull fails, but the index must still be built from the checkout —
+    // a stale manifest repo warns instead of bricking `skid install`.
+    let out = ok(&[
+        "update-index",
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--offline",
+    ]);
+    assert!(out.contains("wrote"), "index built despite pull failure: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
