@@ -126,6 +126,7 @@ pub fn materialize(
     dest: &Path,
     entries: &[PlanEntry],
     meta_body: &str,
+    progress: Option<&dyn Fn(usize, usize, u64)>,
 ) -> io::Result<MaterializeReport> {
     let parent = dest.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -140,7 +141,7 @@ pub fn materialize(
     }
     std::fs::create_dir_all(&staging)?;
 
-    let result = build_tree(store, &staging, entries, meta_body);
+    let result = build_tree(store, &staging, entries, meta_body, progress);
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
@@ -182,12 +183,15 @@ fn build_tree(
     staging: &Path,
     entries: &[PlanEntry],
     meta_body: &str,
+    progress: Option<&dyn Fn(usize, usize, u64)>,
 ) -> io::Result<()> {
     let mut hashes: BTreeSet<String> = BTreeSet::new();
     let mut last_method = None;
     let mut bin_seen: BTreeSet<String> = BTreeSet::new();
+    let total = entries.len();
+    let mut done_bytes: u64 = 0;
 
-    for e in entries {
+    for (i, e) in entries.iter().enumerate() {
         let target = staging.join(&e.env_rel);
         if let Some(dir) = target.parent() {
             std::fs::create_dir_all(dir)?;
@@ -206,6 +210,11 @@ fn build_tree(
                     last_method = Some(method);
                 }
             }
+        }
+
+        done_bytes += e.size;
+        if let Some(f) = progress {
+            f(i + 1, total, done_bytes);
         }
     }
 
@@ -293,7 +302,7 @@ mod tests {
         assert!(store.has_file(&shared[0].hash));
 
         let dest = d.join("env");
-        let rep = materialize(&store, &dest, &plan, "root = \"demo\"\n").unwrap();
+        let rep = materialize(&store, &dest, &plan, "root = \"demo\"\n", None).unwrap();
         assert_eq!(rep.files, 6); // (pkg.toml + 2 files) alpha, (pkg.toml + 2 files) beta
 
         assert_eq!(
@@ -312,8 +321,20 @@ mod tests {
         assert!(dest.join(".skid-env").is_file());
 
         // Re-materialize over the top: atomic swap must work
-        let rep2 = materialize(&store, &dest, &plan, "root = \"demo\"\n").unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let on_progress = |d: usize, t: usize, b: u64| seen.borrow_mut().push((d, t, b));
+        let rep2 = materialize(&store, &dest, &plan, "root = \"demo\"\n", Some(&on_progress))
+            .unwrap();
         assert_eq!(rep2.files, 6);
+        let ticks = seen.borrow().clone();
+        assert_eq!(ticks.len(), 6, "one tick per file: {ticks:?}");
+        assert_eq!(ticks.last().unwrap().0, 6, "last tick is the final file");
+        assert_eq!(ticks.last().unwrap().1, 6, "total reported");
+        assert!(ticks.last().unwrap().2 > 0, "bytes reported");
+        assert!(
+            ticks.windows(2).all(|w| w[0].0 < w[1].0),
+            "progress is monotonic: {ticks:?}"
+        );
         assert!(dest.join("alpha-1.0.0/lib/a.txt").is_file());
         // no staging dirs left behind
         let leftovers: Vec<_> = std::fs::read_dir(&d)

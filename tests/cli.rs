@@ -330,6 +330,54 @@ fn manifests_repo_installs_system_wide() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // --- uninstall ----------------------------------------------------
+    // No pkg.toml under -C, so `remove` takes the system-wide path.
+    let out = ok(&[
+        "remove",
+        "alpha",
+        "-C",
+        root,
+        "--manifests",
+        &mroot,
+        "--store",
+        &store,
+        "--prefix",
+        &prefix,
+        "--offline",
+    ]);
+    assert!(out.contains("removed alpha"), "{out}");
+
+    // the tree and the PATH link are gone; unrelated packages survive
+    assert!(!Path::new(&prefix).join("alpha-1.0.0").exists(), "alpha removed");
+    assert!(!Path::new(&prefix).join("bin/alpha").exists(), "link removed");
+    assert!(
+        Path::new(&prefix).join("beta-1.2.0").exists(),
+        "beta untouched"
+    );
+    assert!(
+        Path::new(&prefix).join("gamma-0.4.1").exists(),
+        "gamma untouched"
+    );
+
+    // removing something that is not installed says so instead of failing oddly
+    let out = run(&[
+        "remove",
+        "nosuchpkg",
+        "-C",
+        root,
+        "--store",
+        &store,
+        "--prefix",
+        &prefix,
+        "--offline",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not installed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -40,6 +40,10 @@ skid-manifests/
       …
 ```
 
+All 26 letter folders `A`–`Z` exist in the repo (each holds a `.gitkeep`,
+since git does not track empty directories), so a new package always has an
+obvious home; names starting with a digit or symbol go under `#`.
+
 `skid install <pkg>` then does, in order:
 
 1. **asks for sudo** — installs are machine-wide;
@@ -51,6 +55,10 @@ skid-manifests/
    fits;
 5. **installs** — extracts into `/opt/skid/<name>-<version>` and links the
    main executable into `/usr/local/bin`.
+
+`skid remove <pkg>` reverses exactly that: it drops every `PATH` entry
+pointing into `/opt/skid/<pkg>-<version>`, then deletes the tree file by
+file behind a progress bar, leaving the other packages untouched.
 
 Packages live in `/opt/skid`, one directory per version, so two versions of
 the same program never fight. `/usr/local/bin` holds only symlinks, which
@@ -103,7 +111,7 @@ glibc/musl.
 | --- | --- |
 | `skid install <pkg>…` | update index, resolve, install system-wide (sudo) |
 | `skid install` | install the package set in `./pkg.toml` into `./env` |
-| `skid remove <pkg>` | unlink a package from the machine |
+| `skid remove <pkg>` | uninstall: unlink from `PATH`, delete the install tree |
 | `skid search <term>` | search the manifests (name and source URL) |
 | `skid update-index` | `git pull` the manifests repo, rebuild the index |
 | `skid sync` | install exactly what `pkg.lock` says |
@@ -261,6 +269,20 @@ with precise errors and exit code 2 for usage mistakes. Output goes through
 `ui.rs`, which renders colour, progress bars and aligned tables using
 `ioctl(TIOCGWINSZ)` for width and degrades to plain text when stdout is not
 a TTY or `NO_COLOR` is set.
+
+Long operations draw one mutable line rather than spamming the terminal —
+fetch, materialize and uninstall all report `i/total`, a percentage, the
+average throughput and a remaining-time estimate:
+
+```text
+[########----------------]  33% fetch beta@1.2.0 1/3  33% · 5.3 KiB/s · ETA <1s
+[################------]  71% beta-1.2.0/pkg.toml 5/7  71% · 1.8 KiB/s · ETA <1s
+[#####---]  67% remove alpha-1.0.0/share/alpha.txt 2/3  67% · 8.2 KiB/s
+```
+
+`progress_line` is a pure function of `(width, fraction, done, total,
+label, rate, eta)`, so the exact rendering — including width fitting and
+ANSI-safe truncation — is unit tested without a terminal.
 
 ---
 

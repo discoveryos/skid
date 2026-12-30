@@ -92,6 +92,54 @@ pub fn bar(fraction: f64, width: usize, label: &str) -> String {
     s
 }
 
+/// Render a full progress line: `[bar] label i/total · rate · ETA`.
+///
+/// `rate` is bytes per second, `eta` the remaining time; both are optional
+/// and simply omitted when unknown. Total visible width is `width`.
+pub fn progress_line(
+    width: usize,
+    fraction: f64,
+    done: usize,
+    total: usize,
+    label: &str,
+    rate: Option<u64>,
+    eta: Option<Duration>,
+) -> String {
+    let width = width.max(24);
+    let frac = fraction.clamp(0.0, 1.0);
+    let mut tail = format!("{label} {done}/{total} {:3.0}%", frac * 100.0);
+    if let Some(r) = rate {
+        tail.push_str(&format!(" · {}/s", human_bytes(r)));
+    }
+    if let Some(e) = eta {
+        tail.push_str(&format!(" · ETA {}", fmt_duration(e)));
+    }
+    let tail_len = visible_len(&tail).min(width.saturating_sub(16));
+    let tail = truncate(&tail, tail_len);
+    // `[` + `]` + ` ` + `NNN%` + ` ` + tail == 8 + inner + tail_len
+    let inner = width.saturating_sub(8 + tail_len).max(4);
+    let filled = (frac * inner as f64).round() as usize;
+    let filled = filled.min(inner);
+    let mut s = String::with_capacity(width + 16);
+    s.push('[');
+    for i in 0..inner {
+        s.push(if i < filled { '#' } else { '-' });
+    }
+    s.push_str(&format!("] {:3.0}% {tail}", frac * 100.0));
+    s
+}
+
+/// Compact duration for ETA lines: `42s`, `3m 07s`, `1h 12m`.
+pub fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0 => "<1s".to_string(),
+        1..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
 /// Visible length ignoring ANSI escape sequences.
 pub fn visible_len(s: &str) -> usize {
     let mut len = 0;
@@ -324,6 +372,30 @@ impl Ui {
         self.progress_active.set(true);
     }
 
+    /// Richer live progress: bar + `done/total` + average rate + ETA.
+    ///
+    /// `bytes_done` (0 when the phase is not byte-oriented) turns the rate
+    /// into `KiB/s`; otherwise the ETA is derived from item counts.
+    pub fn progress_stage(&self, done: usize, total: usize, label: &str, bytes_done: u64) {
+        if self.quiet || !io::stdout().is_terminal() {
+            return;
+        }
+        let frac = if total == 0 {
+            1.0
+        } else {
+            done as f64 / total as f64
+        };
+        let secs = self.start.elapsed().as_secs_f64().max(1e-3);
+        let rate = (bytes_done > 0).then(|| (bytes_done as f64 / secs) as u64);
+        let eta = (done > 0 && total > done)
+            .then(|| Duration::from_secs_f64(secs / done as f64 * (total - done) as f64));
+        let line = progress_line(self.width, frac, done, total, label, rate, eta);
+        let mut stdout = io::stdout().lock();
+        let _ = write!(stdout, "\r\x1b[2K{line}");
+        let _ = stdout.flush();
+        self.progress_active.set(true);
+    }
+
     /// Erase the progress line if one is showing.
     pub fn clear_progress(&self) {
         if self.progress_active.get() && io::stdout().is_terminal() {
@@ -389,6 +461,45 @@ mod tests {
         // tiny widths must not underflow
         let b = bar(0.5, 1, "averylonglabel");
         assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn progress_line_shows_counts_rate_and_eta() {
+        let l = progress_line(
+            72,
+            0.5,
+            2,
+            4,
+            "fetch",
+            Some(12 * 1024),
+            Some(Duration::from_secs(3)),
+        );
+        assert!(l.starts_with('['), "{l}");
+        assert!(l.contains("2/4"), "{l}");
+        assert!(l.contains(" 50%"), "{l}");
+        assert!(l.contains("12.0 KiB/s"), "{l}");
+        assert!(l.contains("ETA 3s"), "{l}");
+        assert_eq!(visible_len(&l), 72, "width must be honoured: {l}");
+
+        let l = progress_line(40, 1.0, 3, 3, "install", None, None);
+        assert!(l.contains("100%"), "{l}");
+        assert!(!l.contains("ETA"), "{l}");
+        assert_eq!(visible_len(&l), 40, "{l}");
+
+        // extreme values stay inside the width and never panic
+        for (f, d, t) in [(-1.0, 0, 0), (2.0, 9, 3), (f64::NAN, 1, 2)] {
+            let l = progress_line(30, f, d, t, "x", Some(0), None);
+            assert!(!l.contains("nan"), "{l}");
+            assert!(visible_len(&l) <= 34, "{l}");
+        }
+    }
+
+    #[test]
+    fn durations_format_compactly() {
+        assert_eq!(fmt_duration(Duration::from_secs(0)), "<1s");
+        assert_eq!(fmt_duration(Duration::from_secs(42)), "42s");
+        assert_eq!(fmt_duration(Duration::from_secs(187)), "3m 07s");
+        assert_eq!(fmt_duration(Duration::from_secs(4320)), "1h 12m");
     }
 
     #[test]

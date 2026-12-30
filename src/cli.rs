@@ -794,15 +794,17 @@ fn install_pipeline(args: &Args, ui: &Ui, relock: bool) -> Result<(), String> {
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut archive_hashes: BTreeSet<String> = BTreeSet::new();
     let total = lock.packages.len();
+    let mut fetched_bytes: u64 = 0;
     for (i, p) in lock.packages.iter().enumerate() {
         if !seen.insert((p.name.clone(), p.version.clone())) {
             continue;
         }
-        if !ui.quiet {
-            ui.progress(i, total, &format!("{}@{}", p.name, p.version));
-        }
         let label = format!("{}@{}", p.name, p.version);
+        if !ui.quiet {
+            ui.progress_stage(i, total, &format!("fetch {label}"), fetched_bytes);
+        }
         let (path, sha) = ensure_archive(ui, &store, args.offline, &p.url, &p.sha256, &label)?;
+        fetched_bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if is_sha256(&sha) {
             archive_hashes.insert(sha.clone());
         }
@@ -820,6 +822,7 @@ fn install_pipeline(args: &Args, ui: &Ui, relock: bool) -> Result<(), String> {
         );
     }
     if !ui.quiet {
+        ui.progress_stage(total, total, "fetch complete", fetched_bytes);
         ui.progress_done();
     }
 
@@ -835,8 +838,15 @@ fn install_pipeline(args: &Args, ui: &Ui, relock: bool) -> Result<(), String> {
         m.version,
         lock_file.display()
     );
-    let report = linker::materialize(&store, &env, &plan, &meta)
+    let on_plan = |done: usize, tot: usize, bytes: u64| {
+        let name = plan.get(done.saturating_sub(1)).map(|e| e.env_rel.as_str());
+        ui.progress_stage(done, tot, name.unwrap_or("write"), bytes);
+    };
+    let report = linker::materialize(&store, &env, &plan, &meta, Some(&on_plan))
         .map_err(|e| format!("materialize {}: {e}", env.display()))?;
+    if !ui.quiet {
+        ui.progress_done();
+    }
 
     let mut hashes: BTreeSet<String> = plan.iter().map(|e| e.hash.clone()).collect();
     // Archives stay alive as long as an environment needs them, otherwise
@@ -922,22 +932,53 @@ fn ui_step_sudo() {
     eprintln!("→ elevated privileges required (sudo)");
 }
 
+/// Where a system install lands: `(prefix, bindir)`.
+///
+/// An explicit `--prefix` is a user-local install — binaries go inside it,
+/// so no sudo is needed. The default system prefix links into
+/// `/usr/local/bin`, like apt does.
+fn target_layout(args: &Args) -> (PathBuf, PathBuf) {
+    let prefix = args
+        .prefix
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/opt/skid"));
+    let bindir = match &args.prefix {
+        Some(_) => prefix.join("bin"),
+        None => PathBuf::from("/usr/local/bin"),
+    };
+    (prefix, bindir)
+}
+
+/// Every file under `dir` as `(path, size)`, sorted for stable progress.
+fn walk_files(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else {
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push((e.path(), md.len()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// `skid install <pkg>…` — update the index, find the package, install it
 /// system-wide under `<prefix>/<name>-<version>` and link its main
 /// executable into `/usr/local/bin`.
 fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
     let wanted: Vec<String> = args.pos(0).to_vec();
     let store = store_root(args)?;
-    let prefix = args
-        .prefix
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("/opt/skid"));
-    // An explicit --prefix is a user-local install: binaries go inside it.
-    // The default system prefix links into /usr/local/bin like apt does.
-    let bindir = match &args.prefix {
-        Some(_) => prefix.join("bin"),
-        None => PathBuf::from("/usr/local/bin"),
-    };
+    let (prefix, bindir) = target_layout(args);
 
     // 1. sudo first — the rest of the run writes to system paths.
     let _reexeced = ensure_sudo(&prefix, &bindir)?;
@@ -1015,12 +1056,17 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
     let mut plan: Vec<PlanEntry> = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut archive_hashes: BTreeSet<String> = BTreeSet::new();
-    for p in &lock.packages {
+    let mut fetched_bytes: u64 = 0;
+    for (i, p) in lock.packages.iter().enumerate() {
         if !seen.insert((p.name.clone(), p.version.clone())) {
             continue;
         }
         let label = format!("{}@{}", p.name, p.version);
+        if !ui.quiet {
+            ui.progress_stage(i, lock.packages.len(), &format!("fetch {label}"), fetched_bytes);
+        }
         let (path, sha) = ensure_archive(ui, &store, args.offline, &p.url, &p.sha256, &label)?;
+        fetched_bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if is_sha256(&sha) {
             archive_hashes.insert(sha.clone());
         }
@@ -1037,14 +1083,27 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         );
     }
     if !ui.quiet {
+        ui.progress_stage(
+            lock.packages.len(),
+            lock.packages.len(),
+            "fetch complete",
+            fetched_bytes,
+        );
         ui.progress_done();
     }
 
     // 6. materialize into the prefix (two-phase atomic commit).
     ui.step(&format!("installing to {}", prefix.display()));
     let meta = format!("root = \"skid-system\"\nroot_version = \"0.0.0\"\n");
-    let report = linker::materialize(&store, &prefix, &plan, &meta)
+    let on_plan = |done: usize, tot: usize, bytes: u64| {
+        let name = plan.get(done.saturating_sub(1)).map(|e| e.env_rel.as_str());
+        ui.progress_stage(done, tot, name.unwrap_or("write"), bytes);
+    };
+    let report = linker::materialize(&store, &prefix, &plan, &meta, Some(&on_plan))
         .map_err(|e| format!("install to {}: {e}", prefix.display()))?;
+    if !ui.quiet {
+        ui.progress_done();
+    }
 
     // 7. expose every executable on PATH via /usr/local/bin symlinks.
     let mut linked = 0usize;
@@ -1083,6 +1142,114 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
     ));
     ui.info(&format!("prefix:   {}", prefix.display()));
     ui.info(&format!("binaries: {} ({linked} link(s))", bindir.display()));
+    Ok(())
+}
+
+/// `skid remove <pkg>` with no `pkg.toml` around: uninstall a system-wide
+/// package. Unlinks every `PATH` entry that points into its install
+/// directory, then deletes the directory file by file behind a progress bar.
+fn system_remove(args: &Args, ui: &Ui) -> Result<(), String> {
+    let raw = args
+        .pos(0)
+        .first()
+        .ok_or_else(|| "usage: skid remove <package>".to_string())?;
+    let name = raw.split('@').next().unwrap_or(raw);
+    let (prefix, bindir) = target_layout(args);
+    ensure_sudo(&prefix, &bindir)?;
+
+    // Installed trees are `<prefix>/<name>-<version>` (or plain `<name>`).
+    let key = format!("{name}-");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    match std::fs::read_dir(&prefix) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let fname = e.file_name().to_string_lossy().into_owned();
+                if e.path().is_dir() && (fname == name || fname.starts_with(&key)) {
+                    dirs.push(e.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("read {}: {e}", prefix.display())),
+    }
+    if dirs.is_empty() {
+        return Err(format!(
+            "'{name}' is not installed under {} — nothing to remove",
+            prefix.display()
+        ));
+    }
+
+    // 1. unlink from PATH: every symlink in bindir pointing into those trees.
+    let mut unlinked = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&bindir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(target) = std::fs::read_link(&p) else {
+                continue;
+            };
+            if dirs.iter().any(|d| target.starts_with(d)) {
+                if std::fs::remove_file(&p).is_ok() {
+                    unlinked += 1;
+                    ui.debug(&format!("unlink {}", p.display()));
+                }
+            }
+        }
+    }
+
+    // 2. delete the files one by one so the bar reports real progress.
+    let files: Vec<(PathBuf, u64)> = dirs.iter().flat_map(|d| walk_files(d)).collect();
+    let total = files.len();
+    let total_bytes: u64 = files.iter().map(|(_, b)| *b).sum();
+    ui.step(&format!(
+        "removing {total} file(s) ({}) from {}",
+        ui::human_bytes(total_bytes),
+        prefix.display()
+    ));
+    let mut done_bytes = 0u64;
+    let mut removed = 0usize;
+    for (i, (p, size)) in files.iter().enumerate() {
+        if !ui.quiet {
+            let rel = p.strip_prefix(&prefix).unwrap_or(p);
+            ui.progress_stage(i, total, &format!("remove {}", rel.display()), done_bytes);
+        }
+        if std::fs::remove_file(p).is_ok() {
+            removed += 1;
+        }
+        done_bytes += size;
+    }
+    if !ui.quiet {
+        ui.progress_stage(total, total, "remove complete", done_bytes);
+        ui.progress_done();
+    }
+
+    // 3. the trees are empty now — drop them, deepest first.
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut trees = 0usize;
+    for d in &dirs {
+        if std::fs::remove_dir_all(d).is_ok() {
+            trees += 1;
+        }
+    }
+    // Last package gone: drop the environment marker too.
+    if std::fs::read_dir(&prefix)
+        .map(|rd| {
+            rd.flatten()
+                .all(|e| e.file_name() == std::ffi::OsString::from(".skid-env"))
+        })
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_file(prefix.join(".skid-env"));
+    }
+
+    ui.success(&format!(
+        "removed {name} ({} file(s), {})",
+        removed,
+        ui::human_bytes(done_bytes)
+    ));
+    ui.info(&format!(
+        "deleted {trees} tree(s), unlinked {unlinked} link(s) from {}",
+        bindir.display()
+    ));
     Ok(())
 }
 
@@ -1160,6 +1327,10 @@ fn cmd_remove(args: &Args, ui: &Ui) -> Result<(), String> {
         .first()
         .ok_or_else(|| "usage: skid remove <package>".to_string())?;
     let path = manifest_path(args);
+    if !path.is_file() {
+        // No project manifest: this is a machine-wide uninstall.
+        return system_remove(args, ui);
+    }
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     let new_text = remove_dep_from_text(&text, name)?;
