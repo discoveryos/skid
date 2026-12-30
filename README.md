@@ -125,6 +125,13 @@ obvious home; names starting with a digit or symbol go under `#`.
    unshared from the store so the recipe can write to it, the recipe runs,
    and the sources it never touched are deleted: an installed package
    carries its program, not the tree it was compiled from.
+   Recipes that do not pick a C dialect themselves run with
+   `CFLAGS="-O2 -std=gnu17 …"`: GCC 15 made `-std=gnu23` the default, where
+   `bool`/`true`/`false` are keywords and `int f()` means `int f(void)`, and
+   GCC 14 had already turned implicit declarations and pointer mismatches
+   into errors. `-O2` is included because exporting `CFLAGS` stops
+   `configure` from adding its own. A step that sets `CFLAGS` on the command
+   line overrides all of it.
 
 `skid remove <pkg>` reverses exactly that: it drops every `PATH` entry
 pointing into `/opt/skid/<pkg>-<version>`, then deletes the tree file by
@@ -169,7 +176,8 @@ main executable is bin/htop
 **`build.skoml`** — the recipe used when no prebuilt fits this machine:
 
 ```text
-build with ./configure --prefix={prefix}
+build with ./autogen.sh
+build with ./configure --prefix={prefix} CPPFLAGS=-I{dep:ncurses}/include LDFLAGS=-L{dep:ncurses}/lib
 build with make -j{jobs}
 build produces bin/htop
 ```
@@ -177,6 +185,13 @@ build produces bin/htop
 Placeholders — `{version}` `{name}` `{arch}` `{libc}` `{prefix}` `{jobs}` —
 are substituted at install time, so one manifest serves x86_64/aarch64 ×
 glibc/musl.
+
+`{dep:NAME}` is the exception: it expands to **another package's install
+directory** under the same prefix, which is how a recipe reaches its
+dependencies' headers and libraries. Dependencies are installed first, so
+the directory is always there when the build runs; naming one that is not
+installed fails the build with a message naming the package instead of
+leaving a literal `{dep:…}` for the shell to trip over.
 
 ### Commands
 

@@ -47,15 +47,51 @@ fn on_path(tool: &str) -> bool {
     }
 }
 
+/// `-std=gnu17` plus the diagnostics GCC 14 turned into errors.
+///
+/// GCC 15 made `-std=gnu23` the default, where `bool`, `true` and `false`
+/// became keywords and `int f()` came to mean `int f(void)`; GCC 14 had
+/// already promoted implicit function declarations and incompatible
+/// pointer types to hard errors. Nearly everything skid builds predates
+/// all of that, so recipes that do not choose a dialect get the older one.
+const C_STD: &str = "-std=gnu17 -Wno-error=implicit-function-declaration \
+                     -Wno-error=incompatible-pointer-types -Wno-error=int-conversion";
+
+/// What `CFLAGS` starts at when the caller has none: `-O2` is included
+/// because exporting `CFLAGS` at all stops `configure` from adding its own
+/// `-g -O2`, and an unoptimised package manager would be a poor one.
+pub const DEFAULT_CFLAGS: &str =
+    "-O2 -std=gnu17 -Wno-error=implicit-function-declaration \
+     -Wno-error=incompatible-pointer-types -Wno-error=int-conversion";
+
+/// Merge skid's C dialect into the environment's flags. An explicit
+/// `-std=` wins outright — a manifest that already knows what it needs is
+/// not second-guessed — and otherwise the defaults ride along after the
+/// caller's own flags. Recipes that set `CFLAGS` on the command line
+/// override all of this, which is the intended escape hatch.
+pub fn merge_cflags(existing: &str) -> String {
+    let existing = existing.trim();
+    if existing.split_whitespace().any(|w| w.starts_with("-std=")) {
+        return existing.to_string();
+    }
+    if existing.is_empty() {
+        DEFAULT_CFLAGS.to_string()
+    } else {
+        format!("{existing} {C_STD}")
+    }
+}
+
 /// Run every step in `pkg_dir`, one `sh -c` per line, in order. Output goes
 /// straight to the terminal: a build that hides its log is a build you
 /// cannot debug.
 pub fn run(ui: &Ui, name: &str, pkg_dir: &Path, steps: &[String]) -> Result<(), String> {
+    let cflags = merge_cflags(&std::env::var("CFLAGS").unwrap_or_default());
     for (i, step) in steps.iter().enumerate() {
         ui.debug(&format!("build {name} [{}/{}]: {step}", i + 1, steps.len()));
         let st = std::process::Command::new("sh")
             .arg("-c")
             .arg(step)
+            .env("CFLAGS", &cflags)
             .current_dir(pkg_dir)
             .status()
             .map_err(|e| format!("build {name}: sh -c {step:?}: {e}"))?;
@@ -216,6 +252,39 @@ mod tests {
         }
         let steps = vec!["true".to_string(), "make".to_string()];
         assert_eq!(real_steps(&steps), vec!["make".to_string()]);
+    }
+
+    #[test]
+    fn cflags_default_to_the_old_dialect() {
+        // unset: -O2 comes back, because exporting CFLAGS suppresses
+        // configure's own -g -O2
+        let d = merge_cflags("");
+        assert!(d.starts_with("-O2 "), "{d}");
+        assert!(d.contains("-std=gnu17"), "{d}");
+        assert!(d.contains("-Wno-error=implicit-function-declaration"), "{d}");
+
+        // set by the caller: their flags are kept and the dialect appended
+        assert_eq!(
+            merge_cflags("-O2 -march=native"),
+            format!("-O2 -march=native {C_STD}")
+        );
+
+        // a caller that picked a standard is not second-guessed
+        assert_eq!(merge_cflags("-O2 -std=gnu11"), "-O2 -std=gnu11");
+        assert_eq!(merge_cflags("  -std=c99  "), "-std=c99");
+    }
+
+    #[test]
+    fn steps_inherit_the_merged_cflags() {
+        let d = std::env::temp_dir().join(format!("skid-cflags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ui = Ui::new(true, false);
+        let steps = vec!["printf '%s' \"$CFLAGS\" > cflags.txt".to_string()];
+        run(&ui, "t", &d, &steps).unwrap();
+        let got = std::fs::read_to_string(d.join("cflags.txt")).unwrap();
+        assert!(got.contains("-std=gnu17"), "got {got:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
