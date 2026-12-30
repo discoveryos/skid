@@ -55,6 +55,7 @@ pub enum Cmd {
     Demo,
     Search,
     UpdateIndex,
+    Upgrade,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +83,8 @@ pub struct Args {
     pub target: Option<String>,
     pub json: bool,
     pub dry_run: bool,
+    /// `upgrade --check`: report, do not install.
+    pub check: bool,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -110,6 +113,7 @@ impl Default for Args {
             target: None,
             json: false,
             dry_run: false,
+            check: false,
             quiet: false,
             verbose: false,
         }
@@ -216,6 +220,7 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(items: I) -> Result<Args, St
                 "--no-default-features" => args.no_default_features = true,
                 "--json" => args.json = true,
                 "--dry-run" => args.dry_run = true,
+                "--check" => args.check = true,
                 "--quiet" | "-q" => args.quiet = true,
                 "--verbose" => args.verbose = true,
                 other => return Err(format!("unknown flag '{other}' (try `skid --help`)")),
@@ -277,6 +282,7 @@ fn command_from_name(name: &str) -> Option<Cmd> {
         "remove" | "rm" | "uninstall" => Cmd::Remove,
         "sync" => Cmd::Sync,
         "update" | "up" => Cmd::Update,
+        "upgrade" | "self-update" | "selfupdate" => Cmd::Upgrade,
         "gc" | "garbage-collect" => Cmd::Gc,
         "index" => Cmd::IndexBuild, // refined below by subcommand
         "pack" => Cmd::Pack,
@@ -398,6 +404,7 @@ fn dispatch(args: &Args, ui: &Ui) -> Result<(), String> {
         Cmd::Demo => cmd_demo(args, ui),
         Cmd::Search => cmd_search(args, ui),
         Cmd::UpdateIndex => cmd_update_index(args, ui),
+        Cmd::Upgrade => cmd_upgrade(args, ui),
     }
 }
 
@@ -414,6 +421,7 @@ COMMANDS:
     remove <pkg>        drop a dependency from pkg.toml and reinstall
     search <term>       search the manifests repository
     update-index        git pull the manifests and rebuild the index
+    upgrade [--check]   replace this skid with the newest published release
     sync                reinstall exactly what pkg.lock says
     update              re-resolve and refresh pkg.lock
     gc [--dry-run]      garbage-collect the content-addressed store
@@ -436,6 +444,7 @@ OPTIONS:
     --store <dir>       CAS root (or $SKID_CACHE, default ~/.cache/skid)
     --env <dir>         environment directory (or $SKID_ENV, default ./env)
     --offline           never touch the network
+    --check             with upgrade: report the newest version only
     --locked            fail if pkg.lock is missing or out of date
     --frozen            like --locked, and never rewrite pkg.lock
     --features <a,b>    extra root features
@@ -1428,6 +1437,147 @@ fn cmd_gc(args: &Args, ui: &Ui) -> Result<(), String> {
 
 /// `skid search <term>` — find packages in the manifests checkout, falling
 /// back to the compiled index when there is no checkout at the default path.
+/// `skid upgrade` — fetch the newest published release and swap this
+/// binary for it. Nothing else on the machine changes: the store, the
+/// index and every installed package stay exactly where they are.
+///
+/// The release archive is read with skid's own extractor and the swap is a
+/// rename over the running executable, so the old image keeps running until
+/// the next exec.
+fn cmd_upgrade(args: &Args, ui: &Ui) -> Result<(), String> {
+    if args.offline {
+        return Err("--offline: skid upgrade needs the network".to_string());
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let arch = std::env::consts::ARCH;
+    let exe = std::env::current_exe().map_err(|e| format!("locate binary: {e}"))?;
+
+    ui.step("checking github.com/discoveryos/skid for the latest release");
+    let body = fetch_https("https://api.github.com/repos/discoveryos/skid/releases/latest")?;
+    let doc = crate::json::Json::parse(&String::from_utf8_lossy(&body))
+        .map_err(|e| format!("github api: {e}"))?;
+    let tag = match doc.get("tag_name").and_then(crate::json::Json::as_str) {
+        Some(t) => t.to_string(),
+        None => {
+            let why = doc
+                .get("message")
+                .and_then(crate::json::Json::as_str)
+                .unwrap_or("unexpected response");
+            return Err(format!("github api: {why}"));
+        }
+    };
+    let latest = tag.trim_start_matches('v');
+    let have = crate::semver::Version::parse(current).map_err(|e| format!("version: {e}"))?;
+    let want = crate::semver::Version::parse(latest)
+        .map_err(|e| format!("release tag '{tag}': {e}"))?;
+
+    if want <= have {
+        ui.heading(&format!("skid {current} is up to date"));
+        ui.info(&format!("latest release: {tag}"));
+        return Ok(());
+    }
+    if args.check {
+        ui.heading(&format!("skid {current} → {latest} available"));
+        ui.info("run `skid upgrade` to install it");
+        return Ok(());
+    }
+
+    let url = format!(
+        "https://github.com/discoveryos/skid/releases/download/v{latest}/skid-v{latest}-{arch}-linux.tar.gz"
+    );
+    ui.step(&format!("downloading {url}"));
+    let blob = fetch_https(&url)?;
+
+    let work = std::env::temp_dir().join(format!("skid-upgrade-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+    let tarball = work.join("release.tar.gz");
+    std::fs::write(&tarball, &blob).map_err(|e| format!("write {}: {e}", tarball.display()))?;
+    let bin = extract_skid_binary(&tarball)?;
+    let _ = std::fs::remove_dir_all(&work);
+
+    if !bin.starts_with(b"\x7fELF") {
+        return Err("the release archive does not contain an ELF `skid`".to_string());
+    }
+
+    swap_binary(&bin, &exe)?;
+    ui.heading(&format!("skid {current} → {latest}"));
+    ui.info(&format!("replaced {}", exe.display()));
+    if exe.display().to_string().contains("/target/") {
+        ui.info("note: that is a development build — `cargo build` will overwrite it again");
+    }
+    Ok(())
+}
+
+/// Pull the `skid` member out of a release tarball, using the same
+/// extractor every install goes through.
+fn extract_skid_binary(tarball: &Path) -> Result<Vec<u8>, String> {
+    let arch =
+        crate::archive::Archive::open(tarball).map_err(|e| format!("open release archive: {e}"))?;
+    let items = arch.items().map_err(|e| format!("read release archive: {e}"))?;
+    let it = items
+        .iter()
+        .find(|i| i.path == "skid")
+        .ok_or_else(|| "release archive has no `skid` binary".to_string())?;
+    arch.read(it).map_err(|e| format!("extract `skid`: {e}"))
+}
+
+/// Put `bin` at `exe`: write it beside the target and rename over it —
+/// atomic, and a process already running the old image is unaffected. When
+/// that directory is not ours to write, fall back to `sudo install`.
+fn swap_binary(bin: &[u8], exe: &Path) -> Result<(), String> {
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", exe.display()))?;
+    let stage = dir.join(format!(".skid-upgrade-{}", std::process::id()));
+    if let Err(e) = std::fs::write(&stage, bin) {
+        return sudo_swap(bin, exe, format!("write {}: {e}", stage.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&stage);
+            return sudo_swap(bin, exe, format!("chmod {}: {e}", stage.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&stage, exe) {
+        let _ = std::fs::remove_file(&stage);
+        return sudo_swap(bin, exe, format!("replace {}: {e}", exe.display()));
+    }
+    Ok(())
+}
+
+fn sudo_swap(bin: &[u8], exe: &Path, why: String) -> Result<(), String> {
+    if std::env::var_os("SKID_SUDO").is_some() {
+        return Err(format!("{why} (re-run with sudo)"));
+    }
+    let work = std::env::temp_dir().join(format!("skid-upgrade-sudo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+    let stage = work.join("skid");
+    std::fs::write(&stage, bin).map_err(|e| format!("write {}: {e}", stage.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o755));
+    }
+
+    ui_step_sudo();
+    let st = std::process::Command::new("sudo")
+        .arg("install")
+        .arg("-m0755")
+        .arg(&stage)
+        .arg(exe)
+        .status()
+        .map_err(|e| format!("sudo: {e} — {why}"))?;
+    let _ = std::fs::remove_dir_all(&work);
+    if !st.success() {
+        return Err(format!("sudo install failed — {why}"));
+    }
+    Ok(())
+}
+
 fn cmd_search(args: &Args, ui: &Ui) -> Result<(), String> {
     let term = args
         .pos(0)
@@ -2653,6 +2803,48 @@ mod tests {
             "lockfile left untouched"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- upgrade ----------------------------------------------------------
+
+    #[test]
+    fn parses_upgrade_command() {
+        assert_eq!(parse(&["upgrade"]).unwrap().cmd, Cmd::Upgrade);
+        let a = parse(&["self-update", "--check"]).unwrap();
+        assert_eq!(a.cmd, Cmd::Upgrade);
+        assert!(a.check, "--check must survive parsing");
+        assert!(!parse(&["upgrade"]).unwrap().check);
+    }
+
+    #[test]
+    fn upgrade_reads_the_binary_out_of_a_release_tarball() {
+        let dir = std::env::temp_dir().join(format!("skid-upg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("skid"), b"\x7fELF a fake binary").unwrap();
+        std::fs::write(src.join("LICENSE"), b"Apache-2.0").unwrap();
+        let tarball = dir.join("release.tar.gz");
+        crate::tar::pack_tar(&src, &tarball).unwrap();
+
+        let bin = extract_skid_binary(&tarball).unwrap();
+        assert_eq!(bin, b"\x7fELF a fake binary");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_refuses_an_archive_without_the_binary() {
+        let dir = std::env::temp_dir().join(format!("skid-upg2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("README"), b"nothing here").unwrap();
+        let tarball = dir.join("release.tar.gz");
+        crate::tar::pack_tar(&src, &tarball).unwrap();
+
+        let err = extract_skid_binary(&tarball).unwrap_err();
+        assert!(err.contains("no `skid`"), "err: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

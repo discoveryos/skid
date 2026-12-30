@@ -36,10 +36,30 @@ prebuilt from GitHub Releases and puts it on `PATH` — into `$SKID_PREFIX/bin`
 falling back to `~/.local/bin` if sudo is unavailable. When no prebuilt
 matches your architecture it clones the repo and builds with `cargo`.
 
+Once installed, skid keeps itself current:
+
+```console
+$ skid upgrade --check
+→ checking github.com/discoveryos/skid for the latest release
+skid 0.1.1 → 0.1.2 available
+        info run `skid upgrade` to install it
+
+$ skid upgrade
+→ downloading https://github.com/discoveryos/skid/releases/download/v0.1.2/skid-v0.1.2-aarch64-linux.tar.gz
+skid 0.1.1 → 0.1.2
+        info replaced /usr/local/bin/skid
+```
+
+The release archive is unpacked with skid's own extractor, and the new
+binary is renamed over the running one — atomic, and the process already
+executing keeps its image until you run it again. Nothing else moves: the
+store, the index and every installed package stay where they are. `sudo`
+is asked for only when the binary's directory is not writable by you.
+
 | Asset | Size | |
 | --- | --- | --- |
-| `skid-v0.1.1-x86_64-linux.tar.gz` | see `./release.sh` | x86_64, static `musl` |
-| `skid-v0.1.1-aarch64-linux.tar.gz` | see `./release.sh` | aarch64, static `musl` |
+| `skid-v0.1.2-x86_64-linux.tar.gz` | see `./release.sh` | x86_64, static `musl` |
+| `skid-v0.1.2-aarch64-linux.tar.gz` | see `./release.sh` | aarch64, static `musl` |
 
 Both prebuilts are **static `musl` PIE binaries**, so one archive per
 architecture runs on any Linux distribution — no `libc` version coupling and
@@ -158,6 +178,7 @@ glibc/musl.
 | `skid remove <pkg>` | uninstall: unlink from `PATH`, delete the install tree |
 | `skid search <term>` | search the manifests checkout (falls back to the index) |
 | `skid update-index` | `git pull` the manifests repo, rebuild the index |
+| `skid upgrade [--check]` | self-update: fetch the newest release and swap this binary |
 | `skid sync` | install exactly what `pkg.lock` says |
 | `skid update` | drop the lockfile and re-resolve |
 | `skid gc [--dry-run]` | prune unreferenced CAS objects and stale staging dirs |
@@ -383,7 +404,7 @@ work at all.
 ```console
 $ cargo build --release
 $ cargo test          # 100+ tests: unit tests per module + tests/cli.rs
-$ ./release.sh        # both static prebuilts: skid-v0.1.1-{x86_64,aarch64}-linux.tar.gz
+$ ./release.sh        # both static prebuilts: skid-v0.1.2-{x86_64,aarch64}-linux.tar.gz
 ```
 
 Release profile: `opt-level = "z"`, `lto`, `codegen-units = 1`,
