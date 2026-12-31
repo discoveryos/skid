@@ -37,6 +37,9 @@ pub struct Skoml {
     pub source: Option<String>,
     /// Prebuilt download URL template.
     pub release: Option<String>,
+    /// SHA-256 of the release archive, 64 hex digits. When present the
+    /// download is verified against it before anything is unpacked.
+    pub sha256: Option<String>,
     /// Executable that belongs on `PATH`, relative to the package root.
     pub main_exe: Option<String>,
     /// Path the build produces (defaults to `main_exe`).
@@ -90,6 +93,16 @@ impl Skoml {
                     }
                     "release" | "release is" | "release template" => {
                         s.release = Some(val.to_string())
+                    }
+                    "sha256" | "checksum" | "sha256 is" => {
+                        let v = val.to_ascii_lowercase();
+                        if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Err(err(format!(
+                                "sha256 must be 64 hex digits, got '{}'",
+                                val
+                            )));
+                        }
+                        s.sha256 = Some(v);
                     }
                     "main executable" | "executable" | "binary" => {
                         s.main_exe = Some(val.to_string())
@@ -174,6 +187,9 @@ impl Skoml {
         }
         if other.release.is_some() {
             self.release = other.release;
+        }
+        if other.sha256.is_some() {
+            self.sha256 = other.sha256;
         }
         if other.main_exe.is_some() {
             self.main_exe = other.main_exe;
@@ -312,6 +328,25 @@ mod tests {
         assert!(all.release.is_some());
         assert_eq!(all.requires, vec!["gcc"]);
         assert_eq!(all.build, vec!["make"]);
+    }
+
+    #[test]
+    fn sha256_is_recorded_and_checked() {
+        let s = Skoml::parse(
+            "package is a\nversion is 1.0.0\nsha256 is \
+             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            "release.skoml",
+        )
+        .unwrap();
+        assert_eq!(
+            s.sha256.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+
+        let bad = Skoml::parse("sha256 is deadbeef\n", "release.skoml").unwrap_err();
+        assert!(bad.to_string().contains("64 hex digits"), "{bad}");
+        let bad = Skoml::parse("sha256 is zzzz\n", "release.skoml").unwrap_err();
+        assert!(bad.to_string().contains("64 hex digits"), "{bad}");
     }
 
     #[test]

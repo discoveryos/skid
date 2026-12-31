@@ -174,7 +174,9 @@ pub fn build_index(root: &Path, base_url: &str) -> Result<Vec<u8>, String> {
                 version,
                 deps,
                 url,
-                cksum: String::new(), // manifests ship no checksum; fetch verifies size
+                // Absent for most manifests; when `sha256 is …` is present
+                // the fetch verifies the archive against it.
+                cksum: s.sha256.clone().unwrap_or_default(),
                 yanked: false,
                 features: Vec::new(),
             },
@@ -285,6 +287,26 @@ mod tests {
         assert!(bytes.len() > 56);
         let idx = crate::index::IndexView::from_bytes(bytes).unwrap();
         assert_eq!(idx.header().pkg_count, 2);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sha256_reaches_the_index() {
+        let d = std::env::temp_dir().join(format!("skid-mf6-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        scaffold(&d);
+        let hash = "a".repeat(64);
+        fs::write(
+            d.join("manifests/A/alpha/release.skoml"),
+            format!(
+                "release is https://dl/alpha-1.0.0.tar.gz\nsha256 is {hash}\nmain executable is bin/alpha\n"
+            ),
+        )
+        .unwrap();
+        let idx = crate::index::IndexView::from_bytes(build_index(&d, "").unwrap()).unwrap();
+        let id = idx.find_pkg("alpha").expect("alpha present");
+        let c = idx.cand_newest_first(id).next().expect("one candidate");
+        assert_eq!(idx.cand_cksum(c), hash, "the checksum must survive the index");
         let _ = fs::remove_dir_all(&d);
     }
 
