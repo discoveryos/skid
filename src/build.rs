@@ -81,28 +81,161 @@ pub fn merge_cflags(existing: &str) -> String {
     }
 }
 
+/// One install's compiling, dependencies included.
+///
+/// The caller totals every recipe's steps before the first build starts,
+/// so the bar has a denominator from the outset; each finished step ticks
+/// it. The clock starts at the first compile, so the ETA counts compiling
+/// only rather than the fetch that came before.
+pub struct Progress {
+    done: usize,
+    total: usize,
+    started: std::time::Instant,
+}
+
+impl Progress {
+    pub fn new(total: usize) -> Self {
+        Self {
+            done: 0,
+            total,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Steps this recipe will actually run — the same filter [`run`] uses.
+    pub fn count(steps: &[String]) -> usize {
+        real_steps(steps).len()
+    }
+
+    fn draw(&self, ui: &Ui, label: &str) {
+        ui.progress_timed(self.done, self.total, label, self.started.elapsed());
+    }
+}
+
+/// Where an interrupted build records how far it got. It lives inside the
+/// package tree, beside the sources it describes, and is removed the moment
+/// the build completes — so finding one means "this tree was cut short".
+const STATE_FILE: &str = ".skid-build";
+
+/// FNV-1a64 over the recipe. A record means nothing once the steps it
+/// counts have changed, so the fingerprint ties the two together.
+fn fingerprint(steps: &[String]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in steps.join("\n").as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn write_state(path: &Path, fp: u64, done: usize) -> std::io::Result<()> {
+    std::fs::write(
+        path,
+        format!("skid-build v1\nfingerprint {fp:x}\ndone {done}\n"),
+    )
+}
+
+/// The step [`run`] should start at: however many steps the last run
+/// finished, or 0 when there is nothing to resume — no record, a
+/// truncated one, or a recipe that no longer matches it.
+pub fn resumed_from(pkg_dir: &Path, steps: &[String]) -> usize {
+    let Ok(text) = std::fs::read_to_string(pkg_dir.join(STATE_FILE)) else {
+        return 0;
+    };
+    let mut fp: Option<u64> = None;
+    let mut done = 0usize;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("fingerprint ") {
+            fp = u64::from_str_radix(v.trim(), 16).ok();
+        } else if let Some(v) = line.strip_prefix("done ") {
+            done = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if fp != Some(fingerprint(steps)) {
+        return 0;
+    }
+    done.min(steps.len())
+}
+
 /// Run every step in `pkg_dir`, one `sh -c` per line, in order. Output goes
 /// straight to the terminal: a build that hides its log is a build you
 /// cannot debug.
-pub fn run(ui: &Ui, name: &str, pkg_dir: &Path, steps: &[String]) -> Result<(), String> {
+///
+/// `progress` is the install-wide step counter; pass `None` when there is
+/// nothing to report (a single package built by hand, a test).
+pub fn run(
+    ui: &Ui,
+    name: &str,
+    pkg_dir: &Path,
+    steps: &[String],
+    mut progress: Option<&mut Progress>,
+) -> Result<(), String> {
     let cflags = merge_cflags(&std::env::var("CFLAGS").unwrap_or_default());
-    for (i, step) in steps.iter().enumerate() {
+    // Resume: a build cut short — Ctrl-C, a reboot, a shell that died —
+    // leaves `.skid-build` behind and the next run continues at the first
+    // step that never finished.
+    let state = pkg_dir.join(STATE_FILE);
+    let from = resumed_from(pkg_dir, steps);
+    if from > 0 {
+        ui.info(&format!("resuming {name} at step {from}/{}", steps.len()));
+        if let Some(p) = &mut progress {
+            p.done += from;
+            p.draw(ui, &format!("build {name}"));
+        }
+    }
+    let fp = fingerprint(steps);
+    for (i, step) in steps.iter().enumerate().skip(from) {
+        let label = format!("build {name} {}/{}", i + 1, steps.len());
+        if let Some(p) = &progress {
+            p.draw(ui, &label);
+        }
         ui.debug(&format!("build {name} [{}/{}]: {step}", i + 1, steps.len()));
-        let st = std::process::Command::new("sh")
+        let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg(step)
             .env("CFLAGS", &cflags)
             .current_dir(pkg_dir)
-            .status()
-            .map_err(|e| format!("build {name}: sh -c {step:?}: {e}"))?;
+            .spawn()
+            .map_err(|e| {
+                ui.clear_progress();
+                format!("build {name}: sh -c {step:?}: {e}")
+            })?;
+        // Poll rather than block: a ten-minute `make` must not freeze the
+        // bar, or the ETA is a promise nobody can watch being kept.
+        let st = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if let Some(p) = &progress {
+                        p.draw(ui, &label);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                Err(e) => {
+                    ui.clear_progress();
+                    return Err(format!("build {name}: waiting on {step:?}: {e}"));
+                }
+            }
+        };
+        if let Some(p) = &mut progress {
+            p.done += 1;
+            p.draw(ui, &label);
+        }
         if !st.success() {
+            ui.clear_progress();
             return Err(format!(
                 "build {name}: step {}/{i_plus} failed ({st}): {step}",
                 i + 1,
                 i_plus = steps.len()
             ));
         }
+        // Written only once a step has finished: a kill *during* a step
+        // re-runs it, and `make` picks up from the objects it already has.
+        if let Err(e) = write_state(&state, fp, i + 1) {
+            ui.debug(&format!("{name}: cannot record build progress: {e}"));
+        }
     }
+    let _ = std::fs::remove_file(&state);
     Ok(())
 }
 
@@ -281,7 +414,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let ui = Ui::new(true, false);
         let steps = vec!["printf '%s' \"$CFLAGS\" > cflags.txt".to_string()];
-        run(&ui, "t", &d, &steps).unwrap();
+        run(&ui, "t", &d, &steps, None).unwrap();
         let got = std::fs::read_to_string(d.join("cflags.txt")).unwrap();
         assert!(got.contains("-std=gnu17"), "got {got:?}");
         let _ = std::fs::remove_dir_all(&d);
@@ -310,6 +443,7 @@ mod tests {
                 "printf 'one' > a.txt".to_string(),
                 "printf 'two' > b.txt".to_string(),
             ],
+            None,
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "one");
@@ -318,10 +452,51 @@ mod tests {
     }
 
     #[test]
+    fn progress_totals_only_the_steps_that_actually_run() {
+        let steps = vec!["true".to_string(), "make -j4".to_string()];
+        assert_eq!(Progress::count(&steps), 1, "noop steps are not counted");
+        assert_eq!(Progress::count(&["true".to_string()]), 0);
+
+        let p = Progress::new(4);
+        assert_eq!((p.done, p.total), (0, 4));
+        // the clock is the compile's own, not the Ui's: it starts now
+        assert!(p.started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_interrupted_build_resumes_at_the_next_step() {
+        let d = tmpdir("resume");
+        let ui = Ui::new(true, false);
+        let steps = vec![
+            "printf one > one.txt".to_string(),
+            "printf two > two.txt".to_string(),
+        ];
+        assert_eq!(resumed_from(&d, &steps), 0, "nothing recorded yet");
+
+        write_state(&d.join(STATE_FILE), fingerprint(&steps), 1).unwrap();
+        assert_eq!(resumed_from(&d, &steps), 1, "one step is on the record");
+
+        run(&ui, "demo", &d, &steps, None).unwrap();
+        assert!(!d.join("one.txt").exists(), "a finished step is not re-run");
+        assert!(d.join("two.txt").exists(), "the unfinished one runs");
+        assert!(!d.join(STATE_FILE).exists(), "record cleared on success");
+
+        // editing the recipe invalidates the record: it counts steps that
+        // are no longer there
+        write_state(&d.join(STATE_FILE), fingerprint(&steps), 1).unwrap();
+        let changed = vec![
+            "printf one > one.txt".to_string(),
+            "printf TWO > two.txt".to_string(),
+        ];
+        assert_eq!(resumed_from(&d, &changed), 0, "changed recipe starts over");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_failing_step_names_itself() {
         let d = tmpdir("fail");
         let ui = Ui::new(true, false);
-        let err = run(&ui, "demo", &d, &["exit 3".to_string()]).unwrap_err();
+        let err = run(&ui, "demo", &d, &["exit 3".to_string()], None).unwrap_err();
         assert!(err.contains("step 1/1"), "err: {err}");
         assert!(err.contains("exit 3"), "err: {err}");
         assert!(err.contains("demo"), "err: {err}");
@@ -388,7 +563,7 @@ mod tests {
         std::fs::write(d.join("main.c"), "x").unwrap();
         let snap = snapshot(&d).unwrap();
         let ui = Ui::new(true, false);
-        assert!(run(&ui, "demo", &d, &["exit 3".to_string()]).is_err());
+        assert!(run(&ui, "demo", &d, &["exit 3".to_string()], None).is_err());
         assert!(d.join("main.c").exists(), "failed build changed nothing");
         // cleanup is a separate, explicit step the caller opts into
         let _ = drop_untouched_sources(&d, &snap);

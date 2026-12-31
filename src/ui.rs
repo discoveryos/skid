@@ -396,6 +396,37 @@ impl Ui {
         self.progress_active.set(true);
     }
 
+    /// Live progress with an explicit clock, for a phase whose ETA must
+    /// not be polluted by the work that came before it: the build runner
+    /// starts its own timer so the countdown covers compiling only, not
+    /// the index update and fetch that preceded it.
+    pub fn progress_timed(&self, done: usize, total: usize, label: &str, elapsed: Duration) {
+        if self.quiet || !io::stdout().is_terminal() {
+            return;
+        }
+        let frac = if total == 0 {
+            1.0
+        } else {
+            done as f64 / total as f64
+        };
+        let secs = elapsed.as_secs_f64().max(1e-3);
+        let eta = (done > 0 && total > done).then(|| {
+            Duration::from_secs_f64(secs / done as f64 * (total - done) as f64)
+        });
+        // Before the first step lands there is no rate to extrapolate
+        // from, so say how long compiling has been going instead — the
+        // clock going blank is worst exactly when the wait feels longest.
+        let label = match eta {
+            Some(_) => label.to_string(),
+            None => format!("{label} · {}", fmt_duration(elapsed)),
+        };
+        let line = progress_line(self.width, frac, done, total, &label, None, eta);
+        let mut stdout = io::stdout().lock();
+        let _ = write!(stdout, "\r\x1b[2K{line}");
+        let _ = stdout.flush();
+        self.progress_active.set(true);
+    }
+
     /// Erase the progress line if one is showing.
     pub fn clear_progress(&self) {
         if self.progress_active.get() && io::stdout().is_terminal() {

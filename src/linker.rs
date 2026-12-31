@@ -322,6 +322,25 @@ pub fn materialize(
     meta_body: &str,
     progress: Option<&dyn Fn(usize, usize, u64)>,
 ) -> io::Result<MaterializeReport> {
+    materialize_with(store, dest, entries, meta_body, progress, false)
+}
+
+/// [`materialize`], with a say about what is already at `dest`.
+///
+/// `preserve` keeps every top-level entry `dest` already holds and brings
+/// in only the new ones, instead of swapping the directory out. A system
+/// prefix needs exactly that: it is home to *every* installed package
+/// while one transaction touches only some of them, so replacing it would
+/// delete the rest — along with their build output, which is what makes an
+/// interrupted compile impossible to resume.
+pub fn materialize_with(
+    store: &Store,
+    dest: &Path,
+    entries: &[PlanEntry],
+    meta_body: &str,
+    progress: Option<&dyn Fn(usize, usize, u64)>,
+    preserve: bool,
+) -> io::Result<MaterializeReport> {
     let parent = dest.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
 
@@ -349,6 +368,10 @@ pub fn materialize(
         dest: dest.to_path_buf(),
     };
 
+    if preserve && dest.exists() {
+        merge_new(dest, &staging)?;
+        return Ok(report);
+    }
     if dest.exists() {
         // rename() cannot replace a non-empty directory, so swap via trash.
         let trash = parent.join(format!(".trash-{}-{}", std::process::id(), nonce));
@@ -423,6 +446,31 @@ fn build_tree(
     Ok(())
 }
 
+/// Move everything *new* out of `staging` into `dest` and leave the rest
+/// alone. An entry `dest` already has wins: it may be an installed
+/// package, a half-compiled one, or the tree a resumed build is working
+/// in. Returns how many entries were added.
+fn merge_new(dest: &Path, staging: &Path) -> io::Result<usize> {
+    let mut added = 0usize;
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        let from = entry.path();
+        let target = dest.join(entry.file_name());
+        if target.exists() {
+            let _ = if from.is_dir() {
+                std::fs::remove_dir_all(&from)
+            } else {
+                std::fs::remove_file(&from)
+            };
+        } else {
+            std::fs::rename(&from, &target)?;
+            added += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(staging);
+    Ok(added)
+}
+
 /// Detect which link method a filesystem uses (for diagnostics).
 pub fn probe_method(dir: &Path) -> LinkMethod {
     let probe_a = dir.join(".skid-probe-src");
@@ -466,6 +514,40 @@ mod tests {
         let arc = dir.join(format!("{name}-{version}.skdp"));
         pack_skdp(&src, &arc).unwrap();
         arc
+    }
+
+    #[test]
+    fn materialize_preserving_keeps_every_other_package() {
+        let d = tmpdir("preserve");
+        let store = Store::open(&d.join("cache")).unwrap();
+
+        let a1 = make_pkg(&d, "alpha", "1.0.0", &[("bin/alpha", "#!/bin/sh\necho a\n")]);
+        let b1 = make_pkg(&d, "beta", "2.0.0", &[("bin/beta", "#!/bin/sh\necho b\n")]);
+        let dest = d.join("prefix");
+
+        let mut plan = Vec::new();
+        plan.extend(plan_package(&store, &a1, "alpha", "1.0.0", "x").unwrap());
+        materialize_with(&store, &dest, &plan, "root = \"demo\"\n", None, true).unwrap();
+
+        // stand in for the recipe's output
+        std::fs::write(dest.join("alpha-1.0.0/Makefile"), b"all:").unwrap();
+
+        // a transaction that never mentions alpha
+        let mut plan2 = Vec::new();
+        plan2.extend(plan_package(&store, &b1, "beta", "2.0.0", "y").unwrap());
+        materialize_with(&store, &dest, &plan2, "root = \"demo\"\n", None, true).unwrap();
+
+        assert!(dest.join("beta-2.0.0/bin/beta").is_file(), "the new package landed");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("alpha-1.0.0/Makefile")).unwrap(),
+            "all:",
+            "the untouched package — and its build output — survived"
+        );
+
+        // without preserve the old semantics still swap everything out
+        materialize_with(&store, &dest, &plan2, "root = \"demo\"\n", None, false).unwrap();
+        assert!(!dest.join("alpha-1.0.0").exists(), "swap mode still replaces");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

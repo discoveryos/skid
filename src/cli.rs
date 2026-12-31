@@ -1027,6 +1027,12 @@ fn expand_dep_dirs(step: &str, prefix: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+/// Written into a package tree once its build has finished (or when it has
+/// nothing to build). Its absence means "unfinished": either never built,
+/// or cut short before a resume point could be recorded.
+const BUILT_MARKER: &str = ".skid-built";
+const BUILT_BODY: &str = "skid-built v1\n";
+
 /// Installed trees for `name` under `prefix`: `<name>` or `<name>-<version>`.
 fn installed_dirs(prefix: &Path, name: &str) -> Vec<PathBuf> {
     let key = format!("{name}-");
@@ -1212,6 +1218,29 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         ui.progress_done();
     }
 
+    // A tree with no marker on it was left by a run that neither finished
+    // nor got far enough to record a resume point. Building into it would
+    // inherit that half state — ncurses' out-of-tree build, for one, chokes
+    // on the generated sources an in-tree attempt left behind — so that one
+    // package is cleared and laid down again. Trees that carry a marker are
+    // untouched: this is what keeps installing one package from disturbing
+    // another.
+    if !entries.is_empty() {
+        for p in &lock.packages {
+            if !entries.iter().any(|e| e.name.eq_ignore_ascii_case(&p.name)) {
+                continue; // no manifest for it: leave it alone
+            }
+            let dir = prefix.join(format!("{}-{}", p.name, p.version));
+            if dir.is_dir()
+                && !dir.join(".skid-built").exists()
+                && !dir.join(".skid-build").exists()
+            {
+                ui.debug(&format!("clearing unfinished tree {}", dir.display()));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     // 6. materialize into the prefix (two-phase atomic commit).
     ui.step(&format!("installing to {}", prefix.display()));
     let meta = format!("root = \"skid-system\"\nroot_version = \"0.0.0\"\n");
@@ -1219,7 +1248,7 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         let name = plan.get(done.saturating_sub(1)).map(|e| e.env_rel.as_str());
         ui.progress_stage(done, tot, name.unwrap_or("write"), bytes);
     };
-    let report = linker::materialize(&store, &prefix, &plan, &meta, Some(&on_plan))
+    let report = linker::materialize_with(&store, &prefix, &plan, &meta, Some(&on_plan), true)
         .map_err(|e| format!("install to {}: {e}", prefix.display()))?;
     if !ui.quiet {
         ui.progress_done();
@@ -1234,6 +1263,30 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
     }
     let arch = std::env::consts::ARCH;
     let libc = crate::skoml::libc();
+    // Every step every package in the plan will run — dependencies first —
+    // so the bar has its denominator before the first compile starts.
+    let mut total_steps = 0usize;
+    let mut counted: BTreeSet<String> = BTreeSet::new();
+    for p in &lock.packages {
+        if !counted.insert(p.name.clone()) {
+            continue;
+        }
+        let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&p.name)) else {
+            continue;
+        };
+        if build::Progress::count(&e.skoml.build) == 0 {
+            continue; // prebuilt: nothing to compile
+        }
+        let exact = prefix.join(format!("{}-{}", p.name, p.version));
+        if exact.join(".skid-built").exists() {
+            continue; // already built: not part of this transaction
+        }
+        if !exact.is_dir() && installed_dirs(&prefix, &p.name).is_empty() {
+            continue;
+        }
+        total_steps += build::Progress::count(&e.skoml.build);
+    }
+    let mut progress = build::Progress::new(total_steps);
     let mut built = 0usize;
     let mut cleaned = 0usize;
     let mut built_dirs: Vec<(String, PathBuf)> = Vec::new();
@@ -1245,10 +1298,6 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&p.name)) else {
             continue;
         };
-        let raw = build::real_steps(&e.skoml.build);
-        if raw.is_empty() {
-            continue; // prebuilt: nothing to compile
-        }
         let exact = prefix.join(format!("{}-{}", p.name, p.version));
         let dir = if exact.is_dir() {
             exact
@@ -1258,6 +1307,17 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
                 None => continue,
             }
         };
+        if dir.join(BUILT_MARKER).exists() {
+            continue; // built by an earlier run
+        }
+        let raw = build::real_steps(&e.skoml.build);
+        if raw.is_empty() {
+            // A prebuilt has nothing to compile, but it is installed all
+            // the same. Recording that stops the next run from clearing it
+            // as an unfinished tree and laying it down again.
+            let _ = std::fs::write(dir.join(BUILT_MARKER), BUILT_BODY);
+            continue;
+        }
         let dir_str = dir.display().to_string();
         let steps: Vec<String> = raw
             .iter()
@@ -1278,11 +1338,25 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         if unshared > 0 {
             ui.debug(&format!("{p_name}: {unshared} file(s) unshared from the store", p_name = p.name));
         }
+        let resume_from = build::resumed_from(&dir, &steps);
         let snap = build::snapshot(&dir).map_err(|e| format!("snapshot {}: {e}", dir.display()))?;
-        build::run(ui, &p.name, &dir, &steps)?;
-        let gone = build::drop_untouched_sources(&dir, &snap)
-            .map_err(|e| format!("clean {}: {e}", dir.display()))?;
-        cleaned += gone;
+        build::run(ui, &p.name, &dir, &steps, Some(&mut progress))?;
+        // A resumed build must not be swept against *this* run's snapshot:
+        // the Makefiles and objects the skipped steps left look untouched
+        // here, so the sweep would delete exactly what the remaining steps
+        // still need. The next build from step one cleans them up.
+        let mut gone = 0usize;
+        if resume_from == 0 {
+            gone = build::drop_untouched_sources(&dir, &snap)
+                .map_err(|e| format!("clean {}: {e}", dir.display()))?;
+            cleaned += gone;
+        } else {
+            ui.info(&format!("kept sources in {}: this build was resumed", p.name));
+        }
+        // The build is over: from here on the tree is installed, not in
+        // progress, and a later run must build into it again only when the
+        // package is removed and reinstalled.
+        let _ = std::fs::write(dir.join(BUILT_MARKER), BUILT_BODY);
         built += 1;
         built_dirs.push((p.name.clone(), dir));
         ui.debug(&format!(
@@ -1291,6 +1365,27 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
             started.elapsed().as_millis(),
             gone
         ));
+    }
+    ui.progress_done();
+    // An upgrade writes a new <name>-<version> tree; the old one is no
+    // longer installed, and step 7 would happily link against it. Only
+    // <name>-<digit>… counts, so `gcc-libs` is never taken for an old `gcc`.
+    for p in &lock.packages {
+        let keep = prefix.join(format!("{}-{}", p.name, p.version));
+        if !keep.exists() {
+            continue;
+        }
+        let key = format!("{}-", p.name);
+        let Ok(rd) = std::fs::read_dir(&prefix) else { continue; };
+        for e in rd.flatten() {
+            let f = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            let Some(tail) = f.strip_prefix(&key) else { continue; };
+            if path.is_dir() && path != keep && tail.starts_with(|c: char| c.is_ascii_digit()) {
+                ui.info(&format!("dropping superseded {f}"));
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
     }
     if built > 0 {
         ui.info(&format!(
