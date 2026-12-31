@@ -117,44 +117,89 @@ impl Progress {
 /// the build completes — so finding one means "this tree was cut short".
 const STATE_FILE: &str = ".skid-build";
 
-/// FNV-1a64 over the recipe. A record means nothing once the steps it
-/// counts have changed, so the fingerprint ties the two together.
-fn fingerprint(steps: &[String]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in steps.join("\n").as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+/// Escape a step so it survives one line of a text file: a recipe is a
+/// shell command, and while they are single-line in practice there is no
+/// law saying so.
+fn escape(step: &str) -> String {
+    step.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-fn write_state(path: &Path, fp: u64, done: usize) -> std::io::Result<()> {
-    std::fs::write(
-        path,
-        format!("skid-build v1\nfingerprint {fp:x}\ndone {done}\n"),
-    )
-}
-
-/// The step [`run`] should start at: however many steps the last run
-/// finished, or 0 when there is nothing to resume — no record, a
-/// truncated one, or a recipe that no longer matches it.
-pub fn resumed_from(pkg_dir: &Path, steps: &[String]) -> usize {
-    let Ok(text) = std::fs::read_to_string(pkg_dir.join(STATE_FILE)) else {
-        return 0;
-    };
-    let mut fp: Option<u64> = None;
-    let mut done = 0usize;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("fingerprint ") {
-            fp = u64::from_str_radix(v.trim(), 16).ok();
-        } else if let Some(v) = line.strip_prefix("done ") {
-            done = v.trim().parse().unwrap_or(0);
+fn unescape(step: &str) -> String {
+    let mut out = String::with_capacity(step.len());
+    let mut chars = step.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
         }
     }
-    if fp != Some(fingerprint(steps)) {
-        return 0;
+    out
+}
+
+/// Record how far this recipe got. The steps are written out in full
+/// rather than hashed: a record you can read is a record you can debug,
+/// and comparing them tells the next run *why* it cannot continue.
+fn write_state(path: &Path, steps: &[String], done: usize) -> std::io::Result<()> {
+    let mut text = format!("skid-build v1\ndone {done}\n");
+    for (i, step) in steps.iter().enumerate() {
+        text.push_str(&format!("step {i} {}\n", escape(step)));
     }
-    done.min(steps.len())
+    std::fs::write(path, text)
+}
+
+/// The step [`run`] should start at, plus why it refused to if it did:
+/// however many steps the last run finished, or 0 with an explanation
+/// when the record is stale — the recipe changed, or the file is
+/// truncated. (0 with `None` means there was nothing to resume.)
+pub fn resumed_from(pkg_dir: &Path, steps: &[String]) -> (usize, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(pkg_dir.join(STATE_FILE)) else {
+        return (0, None);
+    };
+    let mut done = 0usize;
+    let mut recorded: Vec<String> = Vec::new();
+    let mut version_ok = false;
+    for line in text.lines() {
+        if line == "skid-build v1" {
+            version_ok = true;
+        } else if let Some(v) = line.strip_prefix("done ") {
+            done = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("step ") {
+            let Some((idx, body)) = v.split_once(' ') else { continue };
+            match idx.parse::<usize>() {
+                Ok(i) if i == recorded.len() => recorded.push(unescape(body)),
+                _ => return (0, Some("build record is corrupt".into())),
+            }
+        }
+    }
+    if !version_ok {
+        return (0, Some("build record has an unknown format".into()));
+    }
+    if recorded.len() != steps.len() {
+        return (
+            0,
+            Some(format!(
+                "recipe now has {} step(s), the record has {}",
+                steps.len(),
+                recorded.len()
+            )),
+        );
+    }
+    if let Some(i) = recorded.iter().zip(steps).position(|(a, b)| a != b) {
+        return (
+            0,
+            Some(format!("step {} of the recipe has changed", i + 1)),
+        );
+    }
+    (done.min(steps.len()), None)
 }
 
 /// Run every step in `pkg_dir`, one `sh -c` per line, in order. Output goes
@@ -175,15 +220,18 @@ pub fn run(
     // leaves `.skid-build` behind and the next run continues at the first
     // step that never finished.
     let state = pkg_dir.join(STATE_FILE);
-    let from = resumed_from(pkg_dir, steps);
-    if from > 0 {
-        ui.info(&format!("resuming {name} at step {from}/{}", steps.len()));
-        if let Some(p) = &mut progress {
-            p.done += from;
-            p.draw(ui, &format!("build {name}"));
+    let (from, stale) = resumed_from(pkg_dir, steps);
+    match (&stale, from) {
+        (Some(why), _) => ui.info(&format!("{name}: {why} — building from step 1")),
+        (None, n) if n > 0 => {
+            ui.info(&format!("resuming {name} at step {n}/{}", steps.len()));
+            if let Some(p) = &mut progress {
+                p.done += n;
+                p.draw(ui, &format!("build {name}"));
+            }
         }
+        (None, _) => {}
     }
-    let fp = fingerprint(steps);
     for (i, step) in steps.iter().enumerate().skip(from) {
         let label = format!("build {name} {}/{}", i + 1, steps.len());
         if let Some(p) = &progress {
@@ -231,7 +279,7 @@ pub fn run(
         }
         // Written only once a step has finished: a kill *during* a step
         // re-runs it, and `make` picks up from the objects it already has.
-        if let Err(e) = write_state(&state, fp, i + 1) {
+        if let Err(e) = write_state(&state, steps, i + 1) {
             ui.debug(&format!("{name}: cannot record build progress: {e}"));
         }
     }
@@ -471,24 +519,37 @@ mod tests {
             "printf one > one.txt".to_string(),
             "printf two > two.txt".to_string(),
         ];
-        assert_eq!(resumed_from(&d, &steps), 0, "nothing recorded yet");
+        assert_eq!(resumed_from(&d, &steps), (0, None), "nothing recorded yet");
 
-        write_state(&d.join(STATE_FILE), fingerprint(&steps), 1).unwrap();
-        assert_eq!(resumed_from(&d, &steps), 1, "one step is on the record");
+        write_state(&d.join(STATE_FILE), &steps, 1).unwrap();
+        assert_eq!(resumed_from(&d, &steps), (1, None), "one step is on the record");
 
         run(&ui, "demo", &d, &steps, None).unwrap();
         assert!(!d.join("one.txt").exists(), "a finished step is not re-run");
         assert!(d.join("two.txt").exists(), "the unfinished one runs");
         assert!(!d.join(STATE_FILE).exists(), "record cleared on success");
 
-        // editing the recipe invalidates the record: it counts steps that
-        // are no longer there
-        write_state(&d.join(STATE_FILE), fingerprint(&steps), 1).unwrap();
+        // editing the recipe invalidates the record, and says which step
+        // moved rather than silently starting over
+        write_state(&d.join(STATE_FILE), &steps, 1).unwrap();
         let changed = vec![
             "printf one > one.txt".to_string(),
             "printf TWO > two.txt".to_string(),
         ];
-        assert_eq!(resumed_from(&d, &changed), 0, "changed recipe starts over");
+        let (from, why) = resumed_from(&d, &changed);
+        assert_eq!(from, 0, "changed recipe starts over");
+        assert_eq!(why.as_deref(), Some("step 2 of the recipe has changed"));
+
+        // a recipe with a different number of steps is reported as such
+        let shorter = vec!["printf one > one.txt".to_string()];
+        let (from, why) = resumed_from(&d, &shorter);
+        assert_eq!(from, 0);
+        assert_eq!(why.as_deref(), Some("recipe now has 1 step(s), the record has 2"));
+
+        // steps carrying a newline round-trip through the record
+        let multi = vec!["printf a > a.txt".to_string(), "printf b > b.txt\n".to_string()];
+        write_state(&d.join(STATE_FILE), &multi, 2).unwrap();
+        assert_eq!(resumed_from(&d, &multi), (2, None), "escaped steps match");
         let _ = std::fs::remove_dir_all(&d);
     }
 

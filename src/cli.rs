@@ -631,6 +631,21 @@ fn fetch_https(url: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// A metapackage: `depends on` a stack, ships no artifact of its own and
+/// has nothing to compile — `base-system`, `wayland-desktop`. There is
+/// nothing to fetch, so the install records the group and moves on.
+fn is_group(entries: &[manifests::Entry], name: &str) -> bool {
+    entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| {
+            !e.skoml.depends.is_empty()
+                && e.skoml.release.is_none()
+                && build::real_steps(&e.skoml.build).is_empty()
+        })
+        .unwrap_or(false)
+}
+
 fn ensure_archive(
     ui: &Ui,
     store: &Store,
@@ -1191,6 +1206,20 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         if !ui.quiet {
             ui.progress_stage(i, lock.packages.len(), &format!("fetch {label}"), fetched_bytes);
         }
+        if p.url.is_empty() {
+            if !is_group(&entries, &p.name) {
+                return Err(format!("{label}: registry entry has no download URL"));
+            }
+            // Lay down an empty, already-built tree so the group counts as
+            // installed and the next run does not try to fetch it again.
+            let dir = prefix.join(format!("{}-{}", p.name, p.version));
+            if !dir.join(BUILT_MARKER).is_file() {
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{label}: {e}"))?;
+                let _ = std::fs::write(dir.join(BUILT_MARKER), BUILT_BODY);
+                ui.debug(&format!("recorded group {label}"));
+            }
+            continue;
+        }
         let (path, sha) = ensure_archive(ui, &store, args.offline, &p.url, &p.sha256, &label)?;
         fetched_bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if is_sha256(&sha) {
@@ -1338,7 +1367,7 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         if unshared > 0 {
             ui.debug(&format!("{p_name}: {unshared} file(s) unshared from the store", p_name = p.name));
         }
-        let resume_from = build::resumed_from(&dir, &steps);
+        let (resume_from, _) = build::resumed_from(&dir, &steps);
         let snap = build::snapshot(&dir).map_err(|e| format!("snapshot {}: {e}", dir.display()))?;
         build::run(ui, &p.name, &dir, &steps, Some(&mut progress))?;
         // A resumed build must not be swept against *this* run's snapshot:
@@ -1538,7 +1567,13 @@ fn system_remove(args: &Args, ui: &Ui) -> Result<(), String> {
     let mut swept: Vec<String> = Vec::new();
     let store = store_root(args)?;
     let mroot = manifests::repo_dir(&args.manifests, store.root());
-    if let Ok(entries) = manifests::walk(&mroot) {
+    let entries = manifests::walk(&mroot).unwrap_or_default();
+    if is_group(&entries, name) {
+        // Removing `wayland-desktop` removes the group, not the desktop:
+        // a metapackage owns no files of its own, and its dependencies
+        // were installed for it but are not *of* it.
+        ui.info("metapackage: its dependencies stay installed");
+    } else if !entries.is_empty() {
         let closure_of = |start: &str| -> BTreeSet<String> {
             let mut out: BTreeSet<String> = BTreeSet::new();
             let mut stack = vec![start.to_string()];
