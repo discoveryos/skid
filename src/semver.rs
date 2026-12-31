@@ -22,11 +22,18 @@ impl std::error::Error for SemError {}
 
 #[derive(Debug, Clone)]
 pub struct Version {
-    pub major: u16,
-    pub minor: u16,
-    pub patch: u16,
+    /// u32, not u16: noto-fonts is versioned `20201206`. A date is a
+    /// version, and a package the parser refuses is a package the whole
+    /// index refuses to build.
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
     pub pre: String,
     pub build: String,
+    /// Components past the third. Real projects ship them — alsa-lib is
+    /// `1.2.16.1`, not `1.2` — so they are kept and compared, rather
+    /// than the version being rejected outright.
+    pub extra: Vec<u32>,
 }
 
 /// Build metadata is ignored for equality (SemVer 2.0 §10).
@@ -39,8 +46,8 @@ impl PartialEq for Version {
 impl Eq for Version {}
 
 impl Version {
-    pub fn new(major: u16, minor: u16, patch: u16) -> Self {
-        Version { major, minor, patch, pre: String::new(), build: String::new() }
+    pub fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Version { major, minor, patch, pre: String::new(), build: String::new(), extra: Vec::new() }
     }
 
     pub fn parse(s: &str) -> Result<Version, SemError> {
@@ -54,18 +61,22 @@ impl Version {
             None => (core, ""),
         };
         let mut it = core.split('.');
-        let mut next = |what: &str| -> Result<u16, SemError> {
+        let mut next = |what: &str| -> Result<u32, SemError> {
             let t = it
                 .next()
                 .ok_or_else(|| SemError(format!("missing {what} in '{s}'")))?;
-            t.parse::<u16>()
+            t.parse::<u32>()
                 .map_err(|_| SemError(format!("bad number '{t}' in '{s}'")))
         };
         let major = next("major")?;
         let minor = next("minor").unwrap_or(0);
         let patch = next("patch").unwrap_or(0);
-        if it.next().is_some() {
-            return Err(SemError(format!("too many components in '{s}'")));
+        let mut extra = Vec::new();
+        for t in it {
+            extra.push(
+                t.parse::<u32>()
+                    .map_err(|_| SemError(format!("bad number '{t}' in '{s}'")))?,
+            );
         }
         Ok(Version {
             major,
@@ -73,6 +84,7 @@ impl Version {
             patch,
             pre: pre.to_string(),
             build: build.to_string(),
+            extra,
         })
     }
 
@@ -86,7 +98,7 @@ impl Version {
         }
         let core = s.split(['-', '+']).next().unwrap_or(s);
         let mut parts = core.split('.');
-        let mut nums = [0u16; 3];
+        let mut nums = [0u32; 3];
         let mut spec = 0u8;
         for (i, p) in parts.by_ref().enumerate() {
             if i >= 3 {
@@ -99,7 +111,7 @@ impl Version {
                 break;
             }
             nums[i] = p
-                .parse::<u16>()
+                .parse::<u32>()
                 .map_err(|_| SemError(format!("bad version component '{p}'")))?;
             spec = i as u8 + 1;
         }
@@ -125,6 +137,7 @@ impl Version {
                 patch: nums[2],
                 pre: pre.to_string(),
                 build: build.to_string(),
+                extra: Vec::new(),
             },
             spec,
         ))
@@ -143,6 +156,7 @@ impl Ord for Version {
             .cmp(&other.major)
             .then(self.minor.cmp(&other.minor))
             .then(self.patch.cmp(&other.patch))
+            .then_with(|| cmp_extra(&self.extra, &other.extra))
             .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
@@ -156,6 +170,17 @@ impl PartialOrd for Version {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Missing components count as zero, so `1.2.16` < `1.2.16.1`.
+fn cmp_extra(a: &[u32], b: &[u32]) -> Ordering {
+    for i in 0..a.len().max(b.len()) {
+        let ord = a.get(i).copied().unwrap_or(0).cmp(&b.get(i).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
 }
 
 fn cmp_prerelease(a: &str, b: &str) -> Ordering {
@@ -184,6 +209,9 @@ fn cmp_prerelease(a: &str, b: &str) -> Ordering {
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+        for c in &self.extra {
+            write!(f, ".{c}")?;
+        }
         if !self.pre.is_empty() {
             write!(f, "-{}", self.pre)?;
         }
@@ -694,6 +722,20 @@ mod tests {
         assert!(v("1.0.0-alpha.1") < v("1.0.0-alpha.beta"));
         assert!(v("1.0.0-rc.1") < v("1.0.0"));
         assert_eq!(v("1.2.3+build"), v("1.2.3"));
+    }
+
+    #[test]
+    fn four_component_versions_parse_and_order() {
+        // alsa-lib ships 1.2.16.1, and a version the parser refuses is a
+        // package the whole index refuses to build.
+        assert_eq!(v("1.2.16.1").to_string(), "1.2.16.1");
+        assert!(v("1.2.16") < v("1.2.16.1"));
+        assert!(v("1.2.16.2") > v("1.2.16.1"));
+        assert!(v("1.2.16.1") < v("1.2.17"));
+        assert!(Version::parse("x.y.z").is_err(), "a letter is still an error");
+        // A date is a version too: noto-fonts ships `20201206`.
+        assert_eq!(v("20201206").major, 20201206);
+        assert!(v("20201206") > v("2.7"));
     }
 
     #[test]

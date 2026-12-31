@@ -25,10 +25,10 @@ use crate::sys::Mmap;
 // ===========================================================================
 
 pub const MAGIC: [u8; 8] = *b"SKIDIDX1";
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 pub const HEADER_SIZE: usize = 56;
 pub const PKG_SIZE: usize = 16;
-pub const CAND_SIZE: usize = 48;
+pub const CAND_SIZE: usize = 64;
 pub const DEP_SIZE: usize = 32;
 
 /// Sentinel for "this dependency's package id could not be resolved".
@@ -62,18 +62,18 @@ pub struct PkgRec {
 }
 
 /// Candidate flags.
-pub const CAND_YANKED: u16 = 1 << 0;
-pub const CAND_PRERELEASE: u16 = 1 << 1;
+pub const CAND_YANKED: u32 = 1 << 0;
+pub const CAND_PRERELEASE: u32 = 1 << 1;
 
 /// One concrete version of a package.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CandRec {
     pub pkg: u32,
-    pub major: u16,
-    pub minor: u16,
-    pub patch: u16,
-    pub flags: u16,
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub flags: u32,
     pub dep_off: u32,
     pub dep_count: u32,
     pub url_off: u32,
@@ -83,6 +83,11 @@ pub struct CandRec {
     pub pre_len: u32,
     pub feat_off: u32,
     pub feat_len: u32,
+    /// Version components past the third, as a dotted string in the pool:
+    /// alsa-lib is `1.2.16.1`, and that extra `.1` has to survive the trip
+    /// through the index or the package installs under the wrong version.
+    pub extra_off: u32,
+    pub extra_len: u32,
 }
 
 /// Dependency flags.
@@ -242,6 +247,13 @@ impl IndexBuilder {
                 let (url_off, url_len) = intern(&c.url, &mut pool, &mut interned);
                 let (ck_off, _) = intern(&c.cksum, &mut pool, &mut interned);
                 let (pre_off, pre_len) = intern(&v.pre, &mut pool, &mut interned);
+                let extra_str = v
+                    .extra
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let (extra_off, extra_len) = intern(&extra_str, &mut pool, &mut interned);
 
                 let feat_blob = encode_features(&c.features);
                 let (feat_off, feat_len) = intern(&feat_blob, &mut pool, &mut interned);
@@ -284,7 +296,7 @@ impl IndexBuilder {
                 }
                 let dep_count = dep_recs.len() as u32 - dep_first;
 
-                let mut flags = 0u16;
+                let mut flags = 0u32;
                 if c.yanked {
                     flags |= CAND_YANKED;
                 }
@@ -306,6 +318,8 @@ impl IndexBuilder {
                     pre_len,
                     feat_off,
                     feat_len,
+                    extra_off,
+                    extra_len,
                 });
             }
 
@@ -435,19 +449,21 @@ fn write_pkg(out: &mut [u8], r: &PkgRec) {
 
 fn write_cand(out: &mut [u8], r: &CandRec) {
     out[0..4].copy_from_slice(&r.pkg.to_le_bytes());
-    out[4..6].copy_from_slice(&r.major.to_le_bytes());
-    out[6..8].copy_from_slice(&r.minor.to_le_bytes());
-    out[8..10].copy_from_slice(&r.patch.to_le_bytes());
-    out[10..12].copy_from_slice(&r.flags.to_le_bytes());
-    out[12..16].copy_from_slice(&r.dep_off.to_le_bytes());
-    out[16..20].copy_from_slice(&r.dep_count.to_le_bytes());
-    out[20..24].copy_from_slice(&r.url_off.to_le_bytes());
-    out[24..28].copy_from_slice(&r.url_len.to_le_bytes());
-    out[28..32].copy_from_slice(&r.cksum_off.to_le_bytes());
-    out[32..36].copy_from_slice(&r.pre_off.to_le_bytes());
-    out[36..40].copy_from_slice(&r.pre_len.to_le_bytes());
-    out[40..44].copy_from_slice(&r.feat_off.to_le_bytes());
-    out[44..48].copy_from_slice(&r.feat_len.to_le_bytes());
+    out[4..8].copy_from_slice(&r.major.to_le_bytes());
+    out[8..12].copy_from_slice(&r.minor.to_le_bytes());
+    out[12..16].copy_from_slice(&r.patch.to_le_bytes());
+    out[16..20].copy_from_slice(&r.flags.to_le_bytes());
+    out[20..24].copy_from_slice(&r.dep_off.to_le_bytes());
+    out[24..28].copy_from_slice(&r.dep_count.to_le_bytes());
+    out[28..32].copy_from_slice(&r.url_off.to_le_bytes());
+    out[32..36].copy_from_slice(&r.url_len.to_le_bytes());
+    out[36..40].copy_from_slice(&r.cksum_off.to_le_bytes());
+    out[40..44].copy_from_slice(&r.pre_off.to_le_bytes());
+    out[44..48].copy_from_slice(&r.pre_len.to_le_bytes());
+    out[48..52].copy_from_slice(&r.feat_off.to_le_bytes());
+    out[52..56].copy_from_slice(&r.feat_len.to_le_bytes());
+    out[56..60].copy_from_slice(&r.extra_off.to_le_bytes());
+    out[60..64].copy_from_slice(&r.extra_len.to_le_bytes());
 }
 
 fn write_dep(out: &mut [u8], r: &DepRec) {
@@ -835,6 +851,12 @@ impl IndexView {
             patch: c.patch,
             pre: self.str_at(c.pre_off, c.pre_len).to_string(),
             build: String::new(),
+            extra: self
+                .str_at(c.extra_off, c.extra_len)
+                .split('.')
+                .filter(|t| !t.is_empty())
+                .filter_map(|t| t.parse().ok())
+                .collect(),
         }
     }
 
@@ -1011,6 +1033,26 @@ mod tests {
             },
         );
         b
+    }
+
+    #[test]
+    fn four_component_versions_round_trip() {
+        let mut b = IndexBuilder::new();
+        b.add_package(
+            "alsa",
+            CandInput {
+                version: "1.2.16.1".into(),
+                deps: vec![],
+                url: "http://x/alsa-lib-1.2.16.1.tar.xz".into(),
+                cksum: String::new(),
+                yanked: false,
+                features: vec![],
+            },
+        );
+        let view = IndexView::from_bytes(b.build().unwrap()).unwrap();
+        let id = view.find_pkg("alsa").expect("present");
+        let c = view.cand_newest_first(id).next().expect("one candidate");
+        assert_eq!(view.cand_version_str(c), "1.2.16.1");
     }
 
     #[test]
