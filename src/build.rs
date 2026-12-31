@@ -120,11 +120,11 @@ const STATE_FILE: &str = ".skid-build";
 /// Escape a step so it survives one line of a text file: a recipe is a
 /// shell command, and while they are single-line in practice there is no
 /// law saying so.
-fn escape(step: &str) -> String {
+pub fn escape(step: &str) -> String {
     step.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
-fn unescape(step: &str) -> String {
+pub fn unescape(step: &str) -> String {
     let mut out = String::with_capacity(step.len());
     let mut chars = step.chars();
     while let Some(c) = chars.next() {

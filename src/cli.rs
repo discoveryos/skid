@@ -1046,7 +1046,44 @@ fn expand_dep_dirs(step: &str, prefix: &Path) -> Result<String, String> {
 /// nothing to build). Its absence means "unfinished": either never built,
 /// or cut short before a resume point could be recorded.
 const BUILT_MARKER: &str = ".skid-built";
-const BUILT_BODY: &str = "skid-built v1\n";
+const BUILT_STAMP: &str = "skid-built v1\n";
+
+/// What goes into that marker: the stamp, plus the recipe that produced it.
+///
+/// Recording the recipe is what lets a later manifest change take effect.
+/// A manifest that shipped without its `make install` step installs nothing
+/// and links nothing; fixing it must rebuild the tree, not build on top of a
+/// tree that never ran the new step.
+fn built_body(steps: &[String]) -> String {
+    let mut out = String::from(BUILT_STAMP);
+    for step in steps {
+        out.push_str("step ");
+        out.push_str(&crate::build::escape(step));
+        out.push('\n');
+    }
+    out
+}
+
+/// Does this tree's marker describe a build of `steps`?
+///
+/// A marker with no `step` lines was written by an older skid that did not
+/// record recipes. Nothing is known about how such a tree was built, so it
+/// does not match: the tree is cleared and laid down again rather than
+/// trusted, which is the whole point of writing the recipe down.
+fn marker_matches(dir: &Path, steps: &[String]) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(BUILT_MARKER)) else {
+        return false;
+    };
+    if !text.starts_with(BUILT_STAMP.trim_end()) {
+        return false;
+    }
+    let recorded: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("step "))
+        .map(crate::build::unescape)
+        .collect();
+    recorded == steps
+}
 
 /// Installed trees for `name` under `prefix`: `<name>` or `<name>-<version>`.
 fn installed_dirs(prefix: &Path, name: &str) -> Vec<PathBuf> {
@@ -1215,7 +1252,7 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
             let dir = prefix.join(format!("{}-{}", p.name, p.version));
             if !dir.join(BUILT_MARKER).is_file() {
                 std::fs::create_dir_all(&dir).map_err(|e| format!("{label}: {e}"))?;
-                let _ = std::fs::write(dir.join(BUILT_MARKER), BUILT_BODY);
+                let _ = std::fs::write(dir.join(BUILT_MARKER), built_body(&[]));
                 ui.debug(&format!("recorded group {label}"));
             }
             continue;
@@ -1251,20 +1288,33 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
     // nor got far enough to record a resume point. Building into it would
     // inherit that half state — ncurses' out-of-tree build, for one, chokes
     // on the generated sources an in-tree attempt left behind — so that one
-    // package is cleared and laid down again. Trees that carry a marker are
-    // untouched: this is what keeps installing one package from disturbing
-    // another.
+    // package is cleared and laid down again.
+    //
+    // A tree whose marker records a *different* recipe is cleared for the
+    // same reason: the manifest was fixed after the last install (htop
+    // shipped no `make install`, so it built and linked nothing), and
+    // trusting the marker would install on top of a build that never ran
+    // the new steps. Trees whose marker matches are untouched — that is
+    // what keeps installing one package from disturbing another.
     if !entries.is_empty() {
         for p in &lock.packages {
-            if !entries.iter().any(|e| e.name.eq_ignore_ascii_case(&p.name)) {
+            let Some(e) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&p.name))
+            else {
                 continue; // no manifest for it: leave it alone
-            }
+            };
             let dir = prefix.join(format!("{}-{}", p.name, p.version));
-            if dir.is_dir()
-                && !dir.join(".skid-built").exists()
-                && !dir.join(".skid-build").exists()
-            {
-                ui.debug(&format!("clearing unfinished tree {}", dir.display()));
+            if !dir.is_dir() {
+                continue;
+            }
+            let marker = dir.join(BUILT_MARKER);
+            let stale = marker.exists() && !marker_matches(&dir, &build::real_steps(&e.skoml.build));
+            let unfinished = !marker.exists() && !dir.join(".skid-build").exists();
+            if stale || unfinished {
+                ui.debug(&format!(
+                    "clearing {} tree {}",
+                    if stale { "stale" } else { "unfinished" },
+                    dir.display()
+                ));
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
@@ -1344,7 +1394,7 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
             // A prebuilt has nothing to compile, but it is installed all
             // the same. Recording that stops the next run from clearing it
             // as an unfinished tree and laying it down again.
-            let _ = std::fs::write(dir.join(BUILT_MARKER), BUILT_BODY);
+            let _ = std::fs::write(dir.join(BUILT_MARKER), built_body(&[]));
             continue;
         }
         let dir_str = dir.display().to_string();
@@ -1385,7 +1435,7 @@ fn system_install(args: &Args, ui: &Ui) -> Result<(), String> {
         // The build is over: from here on the tree is installed, not in
         // progress, and a later run must build into it again only when the
         // package is removed and reinstalled.
-        let _ = std::fs::write(dir.join(BUILT_MARKER), BUILT_BODY);
+        let _ = std::fs::write(dir.join(BUILT_MARKER), built_body(&raw));
         built += 1;
         built_dirs.push((p.name.clone(), dir));
         ui.debug(&format!(
@@ -2865,6 +2915,38 @@ fn cmd_demo(args: &Args, ui: &Ui) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_changed_recipe_invalidates_the_built_marker() {
+        let d = std::env::temp_dir().join(format!("skid-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+
+        let fixed = vec!["make -j8".to_string(), "make install".to_string()];
+        let _ = std::fs::write(d.join(BUILT_MARKER), built_body(&fixed));
+        assert!(marker_matches(&d, &fixed), "the recipe recorded must match itself");
+
+        let before = vec!["make -j8".to_string()];
+        assert!(
+            !marker_matches(&d, &before),
+            "a tree built without `make install` is stale once the manifest gains it"
+        );
+
+        // An older skid wrote only the stamp. Nothing is known about how
+        // such a tree was built, so it must not be trusted — but a package
+        // with no recipe at all still matches it.
+        let _ = std::fs::write(d.join(BUILT_MARKER), BUILT_STAMP);
+        assert!(!marker_matches(&d, &before), "a stamp-only marker claims no recipe");
+        assert!(marker_matches(&d, &[]), "…and an empty recipe is exactly that");
+
+        // A step containing the escape characters survives the round trip.
+        let odd = vec!["echo \\n and \\\\".to_string()];
+        let _ = std::fs::write(d.join(BUILT_MARKER), built_body(&odd));
+        assert!(marker_matches(&d, &odd));
+
+        assert!(!marker_matches(&d.join("nope"), &[]), "a missing marker matches nothing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use super::*;
 
     fn parse(list: &[&str]) -> Result<Args, String> {
